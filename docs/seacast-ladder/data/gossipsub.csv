@@ -1,0 +1,4 @@
+seed,rung,network,p99_ms,p50_ms,copies,data_copies,udp_copies,min_complete_share,dup_share,asks_per_node,wall_s,p99_per_payload,copies_per_payload,frame_copies
+1,0,all_home,6435.1,5420.6,10.467,10.467,10.467,1.0000,NaN,NaN,245,7481;6064;6219;6435;7373,10.976;12.120;10.417;10.389;10.467,10.467
+1,0,mixed_home_builder,3999.5,3167.2,7.234,7.234,7.234,1.0000,NaN,NaN,152,5956;5857;4000;2834;3015,7.234;6.772;7.448;6.424;7.286,7.234
+1,0,mixed_dc_builder,2189.0,1308.0,6.964,6.964,6.964,1.0000,NaN,NaN,150,2354;2346;2189;2057;1936,7.355;7.085;6.835;6.880;6.964,6.964
