@@ -61,7 +61,7 @@ tasks.register('simulation', Test) {
     }
   }
   // Every -Ddc.pq.* switch of DcPqAttestationRunnerTest, without listing them one by one.
-  System.properties.findAll { it.key.toString().startsWith('dc.pq.') }.each { name, value ->
+  System.properties.findAll { it.key.toString().startsWith('dc.pq.') || it.key.toString().startsWith('dc.seacast.') }.each { name, value ->
     systemProperty name.toString(), value
   }
   // Simulations run QUIC with quic-go-like settings unless told otherwise: go-libp2p's 32-packet initial
