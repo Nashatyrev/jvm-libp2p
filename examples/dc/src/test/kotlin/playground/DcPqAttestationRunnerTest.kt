@@ -3,14 +3,18 @@ package playground
 import io.libp2p.etc.types.millis
 import io.libp2p.example.dc.Bandwidths
 import io.libp2p.example.dc.Bandwidths.mbitPerSecond
+import io.libp2p.example.dc.DcAttackOutcome
 import io.libp2p.example.dc.DcLink
+import io.libp2p.example.dc.DcNetwork
 import io.libp2p.example.dc.DcNetworkBuilder
+import io.libp2p.example.dc.DcNodeProgramFactory
 import io.libp2p.example.dc.DcPublisherSelection
 import io.libp2p.example.dc.DcRunConfig
 import io.libp2p.example.dc.DcScenario
 import io.libp2p.example.dc.DcSlotMessageConfig
 import io.libp2p.example.dc.DcSlotMessageTopics
 import io.libp2p.example.dc.DcSlotMessageType
+import io.libp2p.example.dc.DcWithholdingAttack
 import io.libp2p.example.dc.peerGraph
 import io.libp2p.pubsub.gossip.GossipParams
 import io.libp2p.pubsub.gossip.IWantPolicy
@@ -39,10 +43,14 @@ import kotlin.time.Duration.Companion.seconds
  *  - `subnets` (16), `aggregatesPerSubnet` (4; 1 models an ideal first-seen rule that lets only one
  *    aggregate per subnet travel)
  *  - `sigBytes` (2404; 1204 = bottom layer only, the top layer cached per validator)
- *  - `attestAtMs` (3000), `aggregateAtMs` (6500), `aggregateKiB` (260)
+ *  - `attestAtMs` (3000), `aggregateAtMs` (6500), `aggregateKiB` (260), `aggregateParts` (1; N splits
+ *    each aggregate into N gossip messages from one pool node, and prints when nodes hold all pieces)
  *  - `finalAtMs` (unset = the subnet aggregates are the end product; set = one merged proof of
  *    `finalKiB` (330) is published then by a pool node)
  *  - `background` (true: block, 1 MiB payload and 21 blobs as in `large network`)
+ *  - `blockKiB` (300: a block carrying PQ signatures and proofs, not today's 8 KiB)
+ *  - `d` (8), `dLow` (3d/4 rounded), `dHigh` (3d/2), `dLazy` (6): gossip mesh degree
+ *  - `attackFraction` (unset), `attackIHave` (heartbeat | eager), `attackSeed` (1): withholding attackers
  *  - `vpsSubnets` (2), `homeSubnets` (1), `weakHomeSubnets` (= homeSubnets; the 50/25 tier alone), `slotAttesters` (validators / 32)
  */
 @Tag("simulation")
@@ -58,9 +66,12 @@ class DcPqAttestationRunnerTest {
         val attestAt = (prop("attestAtMs")?.toLong() ?: 3000).milliseconds
         val aggregateAt = (prop("aggregateAtMs")?.toLong() ?: 6500).milliseconds
         val aggregateBytes = (prop("aggregateKiB")?.toInt() ?: 260) * 1024
+        val aggregateParts = prop("aggregateParts")?.toInt() ?: 1
         val finalAt = prop("finalAtMs")?.toLong()?.milliseconds
         val finalBytes = (prop("finalKiB")?.toInt() ?: 330) * 1024
         val background = prop("background") != "false"
+        // A PQ block is dominated by its signatures and proofs; `large network` uses 8 KiB.
+        val blockBytes = (prop("blockKiB")?.toInt() ?: 300) * 1024
         val vpsSubnets = prop("vpsSubnets")?.toInt() ?: 2
         val homeSubnets = prop("homeSubnets")?.toInt() ?: 1
         // The 50/25 tier alone; defaults to what the other two home tiers do.
@@ -78,11 +89,18 @@ class DcPqAttestationRunnerTest {
             "PQ attestations: $slotAttesters votes/slot of $voteBytes B on $subnets subnets at $attestAt " +
                 "(${slotAttesters / subnets} votes, ${slotAttesters / subnets * voteBytes / 1024} KiB per subnet); " +
                 "${subnets * aggregatesPerSubnet} aggregates of ${aggregateBytes / 1024} KiB at $aggregateAt; " +
-                "final proof: ${finalAt?.let { "${finalBytes / 1024} KiB at $it" } ?: "none"}; background=$background"
+                "final proof: ${finalAt?.let { "${finalBytes / 1024} KiB at $it" } ?: "none"}; " +
+                "background=$background" + if (background) " (block ${blockBytes / 1024} KiB)" else ""
         )
 
+        // Mesh degree: eth defaults 8/6/12; a different `d` keeps the same proportions unless overridden.
+        val d = prop("d")?.toInt() ?: 8
+        val dLow = prop("dLow")?.toInt() ?: (d * 3 + 2) / 4
+        val dHigh = prop("dHigh")?.toInt() ?: (d * 3 / 2)
+        val dLazy = prop("dLazy")?.toInt() ?: 6
+        println("PQ attestations: gossip D=$d DLow=$dLow DHigh=$dHigh DLazy=$dLazy")
         val gossipParams = GossipParams.builder()
-            .D(8).DLow(6).DHigh(12).DLazy(6).heartbeatInterval(700.millis)
+            .D(d).DLow(dLow).DHigh(dHigh).DLazy(dLazy).heartbeatInterval(700.millis)
             .build()
             .copy(iWantPolicy = iWantPolicy)
 
@@ -161,7 +179,7 @@ class DcPqAttestationRunnerTest {
             listOf(
                 DcSlotMessageConfig(
                     type = DcSlotMessageType.BLOCK,
-                    sizeBytes = 8 * 1024,
+                    sizeBytes = blockBytes,
                     publishOffset = 0.seconds,
                     publisherGroups = setOf("validator-pools"),
                     publisherSelection = DcPublisherSelection.VALIDATOR_WEIGHTED,
@@ -188,6 +206,22 @@ class DcPqAttestationRunnerTest {
             )
         }
 
+        // Segmented aggregates: each aggregate is split into `aggregateParts` gossip messages, all
+        // published by one pool node. One config per aggregate, so the pieces share a publisher;
+        // the configs are 1 ms apart only because a type's waves need distinct offsets.
+        val aggregateCount = subnets * aggregatesPerSubnet
+        val segmentedAggregates = if (aggregateParts == 1) emptyList() else (0 until aggregateCount).map { i ->
+            DcSlotMessageConfig(
+                type = DcSlotMessageType.AGGREGATES,
+                sizeBytes = (aggregateBytes + aggregateParts - 1) / aggregateParts,
+                publishOffset = aggregateAt + i.milliseconds,
+                publisherGroups = setOf("validator-pools"),
+                publisherSelection = DcPublisherSelection.VALIDATOR_WEIGHTED,
+                messagesPerSlot = aggregateParts,
+                topics = DcSlotMessageTopics.Global
+            )
+        }
+
         val pqMessages = listOfNotNull(
             DcSlotMessageConfig(
                 type = DcSlotMessageType.FFG_ATTESTATION,
@@ -207,7 +241,7 @@ class DcPqAttestationRunnerTest {
                 publisherSelection = DcPublisherSelection.RANDOM_VALIDATORS,
                 messagesPerSlot = subnets * aggregatesPerSubnet,
                 topics = DcSlotMessageTopics.Global
-            ),
+            ).takeIf { aggregateParts == 1 },
             finalAt?.let {
                 DcSlotMessageConfig(
                     type = DcSlotMessageType.AGGREGATES,
@@ -219,7 +253,7 @@ class DcPqAttestationRunnerTest {
                     topics = DcSlotMessageTopics.Global
                 )
             }
-        )
+        ) + segmentedAggregates
 
         val runConfig = DcRunConfig(
             slotCount = slotCount,
@@ -228,11 +262,123 @@ class DcPqAttestationRunnerTest {
             settle = (System.getProperty("dc.settleSeconds")?.toInt() ?: 12).seconds
         )
 
+        val config = DcScenarioRunnerTest.withStreamLanes(DcScenarioRunnerTest.withQuicStats(runConfig))
+        val schedules = DcScenario.defaultMessageSchedules(network, config)
+        // Withholding attackers: drawn from the whole network, except the aggregators of this run --
+        // an aggregate whose only holder withholds it says nothing about the network.
+        val attack = prop("attackFraction")?.toDouble()?.takeIf { it > 0 }?.let { fraction ->
+            val aggregators = schedules.filter { it.config.type == DcSlotMessageType.AGGREGATES }
+                .flatMap { it.messages }.map { it.publisherNodeId }.toSet()
+            DcWithholdingAttack(
+                attackerNodeIds = DcWithholdingAttack.pickAttackers(
+                    network, fraction, aggregators, prop("attackSeed")?.toLong() ?: 1
+                ),
+                startsAt = config.slotTimes[0],
+                eagerIHave = prop("attackIHave") == "eager"
+            )
+        }
+        attack?.let {
+            println(
+                "PQ attestations: ${it.attackerNodeIds.size} withholding attackers from ${it.startsAt}, eagerIHave=${it.eagerIHave}; by group: " +
+                    it.attackerNodeIds.groupingBy { id -> network.node(id).groupName }.eachCount()
+            )
+        }
+
         val report = DcScenario.run(
             network = network,
             graph = graph,
-            config = DcScenarioRunnerTest.withStreamLanes(DcScenarioRunnerTest.withQuicStats(runConfig))
+            config = config.copy(attack = attack),
+            messageSchedules = schedules,
+            onComplete = { factory, _ ->
+                if (attack != null) {
+                    printHonestOutcome(factory, network, attack, DcSlotMessageType.FFG_ATTESTATION, attestAt)
+                    printHonestOutcome(factory, network, attack, DcSlotMessageType.AGGREGATES, aggregateAt)
+                }
+            }
         )
         println(report)
+        if (aggregateParts > 1) printSegmentedAggregates(network, report, config.slotTimes, aggregateParts)
+    }
+
+    /**
+     * When a node holds a whole segmented aggregate: the arrival of the last of its pieces, as time
+     * in the slot, per group. A node missing any piece of an aggregate counts as not delivered.
+     */
+    private fun <R> printSegmentedAggregates(
+        network: DcNetwork<R>,
+        report: io.libp2p.example.dc.DcRunReport,
+        slotTimes: List<kotlin.time.Duration>,
+        parts: Int
+    ) {
+        val (published, deliveries) = report.rawMessages[DcSlotMessageType.AGGREGATES] ?: return
+        val byId = published.associateBy { it.message.id }
+        // (receiver, slot, wave) -> pieces received and the latest arrival, in ms into the slot
+        val complete = HashMap<Triple<Int, Int, Int>, Pair<Int, Double>>()
+        for (d in deliveries) {
+            val pub = byId[d.messageId] ?: continue
+            val msg = pub.message
+            val at = (pub.publishedAt - slotTimes[msg.slotIndex] + d.latency).inWholeMicroseconds / 1000.0
+            val key = Triple(d.receiverNodeId, msg.slotIndex, msg.waveIndex)
+            val (n, last) = complete[key] ?: (0 to 0.0)
+            complete[key] = (n + 1) to maxOf(last, at)
+        }
+        val aggregates = published.map { it.message.slotIndex to it.message.waveIndex }.distinct()
+        val publisherOf = published.associate { (it.message.slotIndex to it.message.waveIndex) to it.message.publisherNodeId }
+        println("segmented aggregates: ${aggregates.size} aggregates of $parts pieces; whole-aggregate arrival (last piece), s into slot:")
+        network.nodes.groupBy { it.groupName }.forEach { (group, nodes) ->
+            val times = ArrayList<Double>()
+            var expected = 0
+            for (node in nodes) for (agg in aggregates) {
+                if (publisherOf[agg] == node.simNodeId) continue
+                expected++
+                val (n, last) = complete[Triple(node.simNodeId, agg.first, agg.second)] ?: continue
+                if (n == parts) times += last
+            }
+            times.sort()
+            fun pct(q: Double) = if (times.isEmpty()) Double.NaN else times[minOf(times.size - 1, (q * times.size).toInt())] / 1000
+            println(
+                "  %-16s complete=%d/%d (%.2f%%) p50=%.2f p90=%.2f p99=%.2f max=%.2f".format(
+                    group, times.size, expected, 100.0 * times.size / expected,
+                    pct(0.5), pct(0.9), pct(0.99), times.lastOrNull()?.div(1000) ?: Double.NaN
+                )
+            )
+        }
+    }
+
+    /**
+     * Messages published by honest nodes, as received by honest subscribers: what an attacker
+     * publishes never leaves it, and what it receives helps nobody.
+     */
+    private fun <R> printHonestOutcome(
+        factory: DcNodeProgramFactory<R>,
+        network: DcNetwork<R>,
+        attack: DcWithholdingAttack,
+        type: DcSlotMessageType,
+        publishOffset: kotlin.time.Duration
+    ) {
+        val recorder = factory.messageRecorders.getValue(type)
+        val messages = recorder.published().map { it.message }.filterNot { attack.isAttacker(it.publisherNodeId) }
+        val honestIds = messages.map { it.id }.toSet()
+        val latencies = recorder.deliveries()
+            .filter { it.messageId in honestIds && !attack.isAttacker(it.receiverNodeId) }
+            .groupBy({ network.node(it.receiverNodeId).groupName ?: "?" }, { it.latency })
+        val expected = hashMapOf<String, Int>()
+        messages.forEach { message ->
+            factory.subscribersOf(message)
+                .filter { it.simNodeId != message.publisherNodeId && !attack.isAttacker(it.simNodeId) }
+                .forEach { expected.merge(it.groupName ?: "?", 1, Int::plus) }
+        }
+        val inSlot = 12.seconds - publishOffset
+        println("HONEST ${type.name}: ${messages.size} messages from honest publishers, publishOffset=$publishOffset")
+        (listOf("ALL") + expected.keys.sorted()).forEach { group ->
+            val want = if (group == "ALL") expected.values.sum() else expected.getValue(group)
+            val got = if (group == "ALL") latencies.values.flatten() else latencies[group].orEmpty()
+            val stats = DcAttackOutcome.Percentiles.of(got)
+            println(
+                "HONEST ${type.name} $group: delivered ${got.size}/$want " +
+                    "(${"%.2f".format(100.0 * got.size / maxOf(1, want))}%) " +
+                    "inSlot=${"%.2f".format(100.0 * got.count { it <= inSlot } / maxOf(1, want))}% ${stats ?: "-"}"
+            )
+        }
     }
 }

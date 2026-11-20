@@ -327,6 +327,7 @@ class DcNodeProgramFactory<R>(
             slotsMeasured = slotsMeasured
         )
         return DcRunReport(
+            rawMessages = messagesByType,
             overall = headlineReport.overall,
             perSlot = headlineReport.perSlot,
             traffic = traffic,

@@ -252,7 +252,13 @@ data class DcRunReport(
     /** Where in the slot each message type's bytes land; see [DcRunConfig.slotTrafficBucketDuration]. */
     val slotTraffic: DcSlotTrafficProfile? = null,
     /** What [gossipControlBytesReceived] was spent on; see [DcControlBreakdown]. */
-    val controlBreakdown: DcControlBreakdown = DcControlBreakdown.EMPTY
+    val controlBreakdown: DcControlBreakdown = DcControlBreakdown.EMPTY,
+    /**
+     * Raw publications and deliveries per type, for runners that need more than the summary
+     * statistics (e.g. when several messages together make up one object). Not printed.
+     */
+    val rawMessages: Map<DcSlotMessageType, Pair<List<DcSlotMessagePublication>, List<DcSlotMessageDelivery>>> =
+        emptyMap()
 ) {
     val gossipControlBytesSent: Long get() = gossipBytesSent - gossipPublishBytesSent
     val gossipControlBytesReceived: Long get() = gossipBytesReceived - gossipPublishBytesReceived

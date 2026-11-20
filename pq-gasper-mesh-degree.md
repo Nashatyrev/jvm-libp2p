@@ -45,4 +45,19 @@ via IWANT (disciplined policy). Honest publishers to honest receivers only.
 
 From 80% attackers with D = 4, some votes reach the aggregators after the 6.5 s aggregation deadline.
 
+## Latency by node type
+
+Lower D trades latency between tiers: home nodes get slightly faster, pools slightly slower.
+p50 / **p99** from publication, seconds, no attack:
+
+| | D = 8 | D = 4 |
+|---|---|---|
+| Pools, votes | 0.23 / **0.84** | 0.40 / **1.04** |
+| Pools, aggregates | 0.34 / **0.62** | 0.60 / **1.08** |
+| Mid home (100/50), votes | 0.67 / **2.61** | 0.79 / **2.38** |
+| Mid home (100/50), aggregates | 0.97 / **2.85** | 1.00 / **2.15** |
+
+Pools have spare bandwidth, so fewer mesh peers only adds hops. Home nodes are link-limited, so fewer
+duplicates frees their downlink and cuts the tail.
+
 Caveats: one slot and one attacker draw per point; attack runs use a 300 KiB block (8 KiB above).
