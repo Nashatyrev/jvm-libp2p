@@ -4,9 +4,9 @@ import io.libp2p.core.PeerId
 import io.libp2p.waggle.WaggleTestNode.Companion.waitFor
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.EnumSource
-import org.junit.jupiter.api.Test
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
@@ -37,7 +37,10 @@ class WaggleRawTopicTest {
     }
 
     private fun node(transport: WaggleTransport = WaggleTransport.TCP_MPLEX) =
-        WaggleTestNode("node-${nodes.size}", Waggle(), transport).also { nodes += it; it.start().get(5, TimeUnit.SECONDS) }
+        WaggleTestNode("node-${nodes.size}", Waggle(), transport).also {
+            nodes += it
+            it.start().get(5, TimeUnit.SECONDS)
+        }
 
     @AfterEach
     fun stop() {

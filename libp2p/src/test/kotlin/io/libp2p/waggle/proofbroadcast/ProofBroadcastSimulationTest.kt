@@ -92,7 +92,7 @@ class ProofBroadcastSimulationTest {
         if (!done) {
             sim.honest.forEach { n ->
                 aggregates.filter { n.completedAt(it.id) == null }.forEach { a ->
-                    println("MISSING ${n} agg=${a.id.aggregatorIndex} state=${n.engine.aggregateState(a.id)} links=${n.links.size} stats=${n.engine.stats}")
+                    println("MISSING $n agg=${a.id.aggregatorIndex} state=${n.engine.aggregateState(a.id)} links=${n.links.size} stats=${n.engine.stats}")
                 }
             }
         }
@@ -199,8 +199,10 @@ class ProofBroadcastSimulationTest {
         assertThat(holders).allMatch { it == 1 }
         assertThat(sim.nodes).allMatch { it.completedAt(other.id) != null }
         assertThat(sim.nodes.flatMap { it.app.penalties }).isEmpty()
-        println("Equivocation: ${sim.nodes.count { it.engine.aggregateState(first.id)?.holdsHeader == true }} nodes hold the first, " +
-            "${sim.nodes.count { it.engine.aggregateState(second.id)?.holdsHeader == true }} the second")
+        println(
+            "Equivocation: ${sim.nodes.count { it.engine.aggregateState(first.id)?.holdsHeader == true }} nodes hold the first, " +
+                "${sim.nodes.count { it.engine.aggregateState(second.id)?.holdsHeader == true }} the second"
+        )
     }
 
     @Test
