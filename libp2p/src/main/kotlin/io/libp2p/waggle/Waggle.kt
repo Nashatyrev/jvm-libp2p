@@ -508,7 +508,10 @@ class Waggle @JvmOverloads constructor(
         }
         messagesSent.incrementAndGet()
         piecesBytesSent.addAndGet(message.pieces.size().toLong())
-        sendStream.ctx.writeAndFlush(message).addListener { peer.queued.decrementAndGet() }
+        // Flushed once the event-thread task is done, so that the messages queued for a stream in one
+        // go leave together: a flush per message would send each small one in a packet of its own
+        sendStream.ctx.write(message).addListener { peer.queued.decrementAndGet() }
+        unflushed += sendStream.ctx
         return SendResult.SENT
     }
 
@@ -628,6 +631,16 @@ class Waggle @JvmOverloads constructor(
         return result
     }
 
+    /** Streams written to in the current event-thread task, flushed at its end. */
+    private val unflushed = LinkedHashSet<ChannelHandlerContext>()
+
+    private fun flushWrites() {
+        if (unflushed.isEmpty()) return
+        val contexts = unflushed.toList()
+        unflushed.clear()
+        contexts.forEach { it.flush() }
+    }
+
     private fun <T> runTask(task: () -> T): CompletableFuture<T> {
         val result = try {
             CompletableFuture.completedFuture(task())
@@ -640,6 +653,7 @@ class Waggle @JvmOverloads constructor(
             CompletableFuture.failedFuture(e)
         }
         drainEvents()
+        flushWrites()
         return result
     }
 

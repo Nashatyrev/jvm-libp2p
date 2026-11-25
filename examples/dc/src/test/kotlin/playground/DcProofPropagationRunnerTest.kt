@@ -50,7 +50,8 @@ import kotlin.time.Duration.Companion.seconds
  * Switches (all `-Ddc.proof.*`): `mode` (gossip | waggle), `nodes` (3713), `superFraction` (0.181),
  * `peers` (34), `committees` (16), `copies` (4), `proofBytes` (200000), `releaseMs` (1000, into
  * the slot), `d`/`dLow`/`dHigh` (8/4/12, the report's mesh-8 setting), `heartbeatMs` (700),
- * `headerCheckMs` (0), `pushPeers` (2), `seed` (42), `out` (CSV of per-host ready times).
+ * `headerCheckMs` (0), `pushPeers` (2), `announceMs` (50), `requestTimeoutMs` (500, plus 16 us per chunk
+ * byte), `seed` (42), `out` (CSV of per-host ready times).
  */
 @Tag("simulation")
 class DcProofPropagationRunnerTest {
@@ -148,7 +149,12 @@ class DcProofPropagationRunnerTest {
             },
             completeAt = runConfig.completeAt,
             // encoded pieces are not cached: 64 proofs x 3 copies x 3713 nodes would be ~140 GB
-            config = ProofBroadcastConfig(pushPeers = prop("pushPeers")?.toInt() ?: 2, cacheEncodedPieces = false),
+            config = ProofBroadcastConfig(
+                pushPeers = prop("pushPeers")?.toInt() ?: 2,
+                announceInterval = java.time.Duration.ofMillis(prop("announceMs")?.toLong() ?: 50),
+                requestTimeout = java.time.Duration.ofMillis(prop("requestTimeoutMs")?.toLong() ?: 500),
+                cacheEncodedPieces = false
+            ),
             headerVerification = headerCheck,
             seed = seed
         )
@@ -207,14 +213,16 @@ class DcProofPropagationRunnerTest {
         if (waggle != null) {
             fun avg(a: java.util.concurrent.atomic.AtomicLongArray) = (0 until a.length()).sumOf { a.get(it) }.toDouble() / a.length()
             println(
-                "waggle: app bytes sent/host=%.2f MB, headers sent/host=%.1f received/host=%.1f, pushed/host=%.0f served/host=%.0f requests/host=%.0f duplicate chunks/host=%.1f, penalties=%d".format(
+                "waggle: app bytes sent/host=%.2f MB, headers sent/host=%.1f received/host=%.1f, pushed/host=%.0f served/host=%.0f requests/host=%.0f (retried %.0f) announcements/host=%.0f send errors/host=%.1f, chunks valid/host=%.0f duplicate/host=%.1f, penalties=%d".format(
                     avg(waggle.bytesSent) / 1e6, avg(waggle.headersSent), avg(waggle.headersReceived), avg(waggle.chunksPushed),
-                    avg(waggle.chunksServed), avg(waggle.requestsSent), avg(waggle.duplicateChunks),
+                    avg(waggle.chunksServed), avg(waggle.requestsSent), avg(waggle.requestsRetried), avg(waggle.announcementsSent),
+                    avg(waggle.sendErrors), avg(waggle.validChunks), avg(waggle.duplicateChunks),
                     (0 until waggle.penalties.length()).sumOf { waggle.penalties.get(it) }
                 )
             )
+            println("udp packets sent/host=%.0f".format(report.traffic.overall.avgPacketsSentPerNode))
         } else {
-            println("gossip: publish bytes sent/host=%.2f MB, all gossip bytes sent/host=%.2f MB".format(report.gossipPublishBytesSent / 1e6 / network.nodeCount, report.gossipBytesSent / 1e6 / network.nodeCount))
+            println("gossip: publish bytes sent/host=%.2f MB, all gossip bytes sent/host=%.2f MB, udp packets sent/host=%.0f".format(report.gossipPublishBytesSent / 1e6 / network.nodeCount, report.gossipBytesSent / 1e6 / network.nodeCount, report.traffic.overall.avgPacketsSentPerNode))
         }
         prop("out")?.let { path ->
             File(path).also { it.parentFile?.mkdirs() }.printWriter().use { w ->

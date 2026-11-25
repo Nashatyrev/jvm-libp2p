@@ -103,6 +103,10 @@ class DcProofBroadcast(
     val chunksPushed = AtomicLongArray(nodeCount)
     val chunksServed = AtomicLongArray(nodeCount)
     val requestsSent = AtomicLongArray(nodeCount)
+    val requestsRetried = AtomicLongArray(nodeCount)
+    val announcementsSent = AtomicLongArray(nodeCount)
+    val sendErrors = AtomicLongArray(nodeCount)
+    val validChunks = AtomicLongArray(nodeCount)
     val duplicateChunks = AtomicLongArray(nodeCount)
     val penalties = AtomicLongArray(nodeCount)
 
@@ -153,6 +157,10 @@ class DcProofBroadcast(
                     chunksPushed.set(simNodeId, s.chunksPushed)
                     chunksServed.set(simNodeId, s.chunksServed)
                     requestsSent.set(simNodeId, s.requestsSent)
+                    requestsRetried.set(simNodeId, s.requestsRetried)
+                    announcementsSent.set(simNodeId, s.announcementsSent)
+                    sendErrors.set(simNodeId, s.sendErrors)
+                    validChunks.set(simNodeId, s.chunksReceived["valid"] ?: 0)
                     duplicateChunks.set(simNodeId, s.chunksReceived["duplicate"] ?: 0)
                     penalties.set(simNodeId, s.penalties.values.sum())
                 }
