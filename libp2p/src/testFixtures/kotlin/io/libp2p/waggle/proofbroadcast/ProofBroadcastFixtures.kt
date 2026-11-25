@@ -3,8 +3,11 @@ package io.libp2p.waggle.proofbroadcast
 import io.libp2p.waggle.proofbroadcast.SignedAggregateHeader.Companion.XMSS_SIGNATURE_SIZE
 import java.util.BitSet
 
-/** A proof of [length] bytes that vary, so that no two chunks are equal. */
-fun testProof(length: Int, seed: Int = 0): ByteArray = ByteArray(length) { ((it + seed) % 251).toByte() }
+/**
+ * A proof of [length] pseudo-random bytes: like a real STARK proof, it does not compress, and no
+ * two chunks are equal.
+ */
+fun testProof(length: Int, seed: Int = 0): ByteArray = ByteArray(length).also { java.util.Random(seed.toLong()).nextBytes(it) }
 
 /**
  * A stand-in leanXMSS signature of [message] by [aggregatorIndex]: SHA-256 of both, repeated
