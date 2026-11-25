@@ -26,6 +26,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -95,6 +96,7 @@ class Waggle @JvmOverloads constructor(
     private val connectionIds = AtomicLong()
     private val connections = mutableMapOf<Connection, PeerConnection>()
     private val subscribedTopics = mutableSetOf<WBytes>()
+    private val topicHandlers = mutableMapOf<WBytes, WaggleTopicHandler>()
 
     private val messagesSent = AtomicLong()
     private val piecesBytesSent = AtomicLong()
@@ -154,6 +156,79 @@ class Waggle @JvmOverloads constructor(
     fun subscribe(topic: String) = subscribe(topicOf(topic))
 
     /**
+     * Subscribes to [topic] in application-driven mode: every message received on it goes to
+     * [handler] as it is, and the application sends through the returned channel. Waggle keeps
+     * no object state for the topic and sends nothing on it by itself; see
+     * [WaggleTopicHandler]. The peers already subscribed to the topic are reported to
+     * [handler] right away.
+     *
+     * @return `null` when already subscribed
+     */
+    fun subscribe(topic: WBytes, handler: WaggleTopicHandler): CompletableFuture<WaggleTopicChannel?> = onEventThread {
+        if (!subscribedTopics.add(topic)) return@onEventThread null
+        topicHandlers[topic] = handler
+        connections.values.map { it.peerId }.distinct()
+            .filter { peerSubscribed(it, topic) }
+            .forEach { peerId -> notify(handler) { onPeerSubscribed(peerId) } }
+        connections.values.forEach { openReceiveStream(it, topic) }
+        TopicChannel(topic)
+    }
+
+    fun subscribe(topic: String, handler: WaggleTopicHandler) = subscribe(topicOf(topic), handler)
+
+    /** The scheduler of the Waggle event thread. */
+    val scheduler: WaggleScheduler = object : WaggleScheduler {
+        override fun nanoTime() = System.nanoTime()
+        override fun schedule(delayNanos: Long, task: () -> Unit): ScheduledFuture<*> =
+            executor.schedule({ onEventThread(task) }, delayNanos, TimeUnit.NANOSECONDS)
+        override fun execute(task: () -> Unit) {
+            executor.execute { onEventThread(task) }
+        }
+    }
+
+    private inner class TopicChannel(override val topic: WBytes) : WaggleTopicChannel {
+        override val scheduler get() = this@Waggle.scheduler
+
+        override fun send(peerId: PeerId, message: WaggleMessage): Boolean {
+            val peer = connections.values.filter { it.peerId == peerId && topic in it.sendStreams }
+                .maxByOrNull { it.id.value } ?: return false
+            val pieces = ObjectPieces.newBuilder().setObjectID(message.objectId.toProtobuf()).also { b ->
+                message.metadata?.let { b.setPiecesMetadata(it.toProtobuf()) }
+                message.pieces?.let { b.setPieces(it.toProtobuf()) }
+            }.build()
+            return send(peer, topic, pieces) == SendResult.SENT
+        }
+
+        override fun queued(peerId: PeerId) =
+            connections.values.filter { it.peerId == peerId }.sumOf { it.queued.get() }
+
+        override fun subscribedPeers() =
+            connections.values.filter { topic in it.sendStreams }.map { it.peerId }.distinct()
+
+        override fun unsubscribe() {
+            onEventThread { if (topicHandlers.containsKey(topic)) unsubscribe(topic) }
+        }
+    }
+
+    private fun peerSubscribed(peerId: PeerId, topic: WBytes) =
+        connections.values.any { it.peerId == peerId && topic in it.sendStreams }
+
+    private fun peerPublishing(peerId: PeerId, topic: WBytes) =
+        connections.values.any { it.peerId == peerId && topic in it.receiveStreams }
+
+    private fun notify(handler: WaggleTopicHandler, call: WaggleTopicHandler.() -> Unit) {
+        try {
+            handler.call()
+        } catch (e: Exception) {
+            logger.warn("Waggle topic handler failed", e)
+        }
+    }
+
+    private fun notifyTopic(topic: WBytes, call: WaggleTopicHandler.() -> Unit) {
+        topicHandlers[topic]?.let { notify(it, call) }
+    }
+
+    /**
      * Unsubscribes from [topic], closing its subscription streams and dropping
      * everything cached and tracked for it.
      *
@@ -161,6 +236,7 @@ class Waggle @JvmOverloads constructor(
      */
     fun unsubscribe(topic: WBytes): CompletableFuture<Boolean> = onEventThread {
         if (!subscribedTopics.remove(topic)) return@onEventThread false
+        topicHandlers.remove(topic)
         connections.values.forEach { conn -> conn.receiveStreams.remove(topic)?.closeWrite() }
         state.removeTopic(topic)
         true
@@ -248,8 +324,12 @@ class Waggle @JvmOverloads constructor(
         connections.remove(peer.connection)
         state.connectionClosed(peer.id)
         peer.sendStreams.keys.forEach { emit(WaggleEvent.Unsubscribed(peer.peerId, it)) }
+        val sendTopics = peer.sendStreams.keys.toList()
+        val receiveTopics = peer.receiveStreams.keys.toList()
         peer.sendStreams.clear()
         peer.receiveStreams.clear()
+        sendTopics.filter { !peerSubscribed(peer.peerId, it) }.forEach { notifyTopic(it) { onPeerUnsubscribed(peer.peerId) } }
+        receiveTopics.filter { !peerPublishing(peer.peerId, it) }.forEach { notifyTopic(it) { onReceiveStreamClosed(peer.peerId) } }
     }
 
     // ---------------------------------------------------------------- receive streams
@@ -281,11 +361,15 @@ class Waggle @JvmOverloads constructor(
             stream.closeWrite()
             return
         }
+        val first = !peerPublishing(peer.peerId, topic)
         peer.receiveStreams[topic] = stream
+        if (first) notifyTopic(topic) { onReceiveStreamOpened(peer.peerId) }
     }
 
     private fun onReceiveStreamClosed(peer: PeerConnection, topic: WBytes, stream: Stream) {
-        if (peer.receiveStreams[topic] === stream) peer.receiveStreams.remove(topic)
+        if (peer.receiveStreams[topic] !== stream) return
+        peer.receiveStreams.remove(topic)
+        if (!peerPublishing(peer.peerId, topic)) notifyTopic(topic) { onReceiveStreamClosed(peer.peerId) }
     }
 
     private inner class ReceiveStreamHandler(
@@ -393,12 +477,14 @@ class Waggle @JvmOverloads constructor(
         }
         peer!!
         // A peer that resubscribes before its old stream closed replaces it
+        val first = !peerSubscribed(peer.peerId, topic)
         val replaced = peer.sendStreams.put(topic, SendStream(stream, ctx))
         if (replaced != null) {
             replaced.stream.close()
         } else {
             emit(WaggleEvent.Subscribed(peer.peerId, topic))
         }
+        if (first) notifyTopic(topic) { onPeerSubscribed(peer.peerId) }
     }
 
     private fun onRemoteUnsubscribed(stream: Stream, topic: WBytes) {
@@ -406,6 +492,7 @@ class Waggle @JvmOverloads constructor(
         if (peer.sendStreams[topic]?.stream !== stream) return
         peer.sendStreams.remove(topic)
         emit(WaggleEvent.Unsubscribed(peer.peerId, topic))
+        if (!peerSubscribed(peer.peerId, topic)) notifyTopic(topic) { onPeerUnsubscribed(peer.peerId) }
     }
 
     private enum class SendResult { SENT, FULL, NOT_SUBSCRIBED }
@@ -465,6 +552,11 @@ class Waggle @JvmOverloads constructor(
 
     private fun onReceived(peer: PeerConnection, received: ReceivedPieces) {
         if (received.topic !in subscribedTopics || peer.closed) return
+        topicHandlers[received.topic]?.let { handler ->
+            val message = WaggleMessage(received.objectId.array, received.metadata, received.pieces)
+            notify(handler) { onMessage(peer.peerId, message) }
+            return
+        }
         val outcome = try {
             state.received(peer.id, peer.peerId, received)
         } catch (e: InvalidShardDataException) {
