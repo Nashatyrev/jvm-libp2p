@@ -23,6 +23,9 @@ import java.util.concurrent.CompletableFuture
  * @param maxPendingPieces the pieces of an aggregate kept while its header is checked (Lighthouse)
  * @param headerVerificationTimeout when to give up on a header that was not checked (Lighthouse)
  * @param cleanUpInterval how often aggregates out of their tracking window are dropped
+ * @param cacheEncodedPieces keep each chunk's encoded pieces, with and without the header, for
+ *   the next peer it is sent to (Lighthouse does); `false` encodes on every send, which a
+ *   simulator of thousands of nodes needs to keep its memory in check
  */
 data class ProofBroadcastConfig(
     val pushPeers: Int = 2,
@@ -36,7 +39,8 @@ data class ProofBroadcastConfig(
     val requestRetryDelay: Duration = Duration.ofMillis(100),
     val maxPendingPieces: Int = ProofChunks.TOTAL_PROOF_CHUNKS,
     val headerVerificationTimeout: Duration = Duration.ofSeconds(2),
-    val cleanUpInterval: Duration = Duration.ofSeconds(1)
+    val cleanUpInterval: Duration = Duration.ofSeconds(1),
+    val cacheEncodedPieces: Boolean = true
 )
 
 /** The outcome of the checks of a header. */

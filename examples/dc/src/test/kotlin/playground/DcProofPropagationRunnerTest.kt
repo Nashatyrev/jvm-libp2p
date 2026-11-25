@@ -147,7 +147,8 @@ class DcProofPropagationRunnerTest {
                 DcProofAggregate.create(i, i % committees, i / committees, copies, producers[i], releaseAt, 0, proofBytes, seed)
             },
             completeAt = runConfig.completeAt,
-            config = ProofBroadcastConfig(pushPeers = prop("pushPeers")?.toInt() ?: 2),
+            // encoded pieces are not cached: 64 proofs x 3 copies x 3713 nodes would be ~140 GB
+            config = ProofBroadcastConfig(pushPeers = prop("pushPeers")?.toInt() ?: 2, cacheEncodedPieces = false),
             headerVerification = headerCheck,
             seed = seed
         )

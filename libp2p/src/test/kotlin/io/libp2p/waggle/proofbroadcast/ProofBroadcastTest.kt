@@ -96,6 +96,30 @@ class ProofBroadcastTest {
     }
 
     @Test
+    fun `without the cache the same messages are sent`() {
+        fun sentBy(cache: Boolean): List<ByteArray> {
+            val scheduler = VirtualScheduler()
+            val channel = RecordingTopicChannel(scheduler)
+            val engine = ProofBroadcast(TestProofBroadcastApp(), ProofBroadcastConfig(cacheEncodedPieces = cache), Random(1))
+            engine.attach(channel)
+            val peers = (1..3).map { PeerId(ByteArray(32) { b -> (it + b).toByte() }) }
+            peers.forEach {
+                channel.subscribed += it
+                engine.onPeerSubscribed(it)
+                engine.onReceiveStreamOpened(it)
+            }
+            engine.publish(agg.header, agg.chunks)
+            scheduler.runDue()
+            return channel.sent.map { it.second.pieces ?: ByteArray(0) }
+        }
+
+        val cached = sentBy(true)
+        val uncached = sentBy(false)
+        assertThat(uncached).hasSameSizeAs(cached)
+        cached.zip(uncached).forEach { (a, b) -> assertThat(b).isEqualTo(a) }
+    }
+
+    @Test
     fun `the header is sent with the first chunk to each peer only`() {
         val peers = (1..3).map { addPeer() }
 

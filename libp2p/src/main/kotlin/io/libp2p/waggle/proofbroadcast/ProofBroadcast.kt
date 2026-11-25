@@ -762,6 +762,9 @@ class ProofBroadcast(
         fun encodedChunk(index: Int, withHeader: Boolean): ByteArray? {
             val signedHeader = heldHeader() ?: return null
             val chunk = chunks[index] as? Chunk.Valid ?: return null
+            if (!config.cacheEncodedPieces) {
+                return ProofBroadcastWire.encodePiece(AggregatePiece(if (withHeader) signedHeader else null, chunk.chunk))
+            }
             return if (withHeader) {
                 chunk.encodedWithHeader ?: ProofBroadcastWire.encodePiece(AggregatePiece(signedHeader, chunk.chunk)).also { chunk.encodedWithHeader = it }
             } else {
