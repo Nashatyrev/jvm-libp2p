@@ -50,3 +50,20 @@ sealed class WaggleEvent {
     /** A message to a peer was dropped because its connection's send queue is full. */
     data class FullQueue(val peerId: PeerId) : WaggleEvent()
 }
+
+/**
+ * Traffic counters of a [Waggle] instance.
+ *
+ * @param messagesSent [waggle.pb.Waggle.ObjectPieces] messages queued for sending
+ * @param piecesBytesSent bytes of `pieces` in them
+ * @param messagesReceived messages received, useful or not
+ * @param piecesBytesReceived bytes of `pieces` in them, duplicates included
+ * @param messagesDropped messages not sent because a connection's queue was full
+ */
+data class WaggleStats(
+    val messagesSent: Long,
+    val piecesBytesSent: Long,
+    val messagesReceived: Long,
+    val piecesBytesReceived: Long,
+    val messagesDropped: Long
+)

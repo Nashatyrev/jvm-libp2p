@@ -96,6 +96,12 @@ class Waggle @JvmOverloads constructor(
     private val connections = mutableMapOf<Connection, PeerConnection>()
     private val subscribedTopics = mutableSetOf<WBytes>()
 
+    private val messagesSent = AtomicLong()
+    private val piecesBytesSent = AtomicLong()
+    private val messagesReceived = AtomicLong()
+    private val piecesBytesReceived = AtomicLong()
+    private val messagesDropped = AtomicLong()
+
     /** One connection to a peer, and the Waggle streams on it. */
     private inner class PeerConnection(val connection: Connection) {
         val id = ConnectionId(connectionIds.incrementAndGet())
@@ -177,6 +183,15 @@ class Waggle @JvmOverloads constructor(
     }
 
     fun publish(topic: String, shard: Shard) = publish(topicOf(topic), shard)
+
+    /** Traffic counters since this instance was created. */
+    fun stats() = WaggleStats(
+        messagesSent.get(),
+        piecesBytesSent.get(),
+        messagesReceived.get(),
+        piecesBytesReceived.get(),
+        messagesDropped.get()
+    )
 
     /** The topics the local node is subscribed to. */
     fun getSubscribedTopics(): CompletableFuture<Set<WBytes>> = onEventThread { subscribedTopics.toSet() }
@@ -287,6 +302,8 @@ class Waggle @JvmOverloads constructor(
 
         override fun channelRead(ctx: ChannelHandlerContext, msg: Any) {
             msg as ObjectPieces
+            messagesReceived.incrementAndGet()
+            piecesBytesReceived.addAndGet(msg.pieces.size().toLong())
             val received = ReceivedPieces(
                 topic,
                 msg.objectID.toByteArray().toWBytes(),
@@ -394,8 +411,11 @@ class Waggle @JvmOverloads constructor(
         val sendStream = peer.sendStreams[topic] ?: return SendResult.NOT_SUBSCRIBED
         if (peer.queued.incrementAndGet() > config.maxConnectionQueueLimit) {
             peer.queued.decrementAndGet()
+            messagesDropped.incrementAndGet()
             return SendResult.FULL
         }
+        messagesSent.incrementAndGet()
+        piecesBytesSent.addAndGet(message.pieces.size().toLong())
         sendStream.ctx.writeAndFlush(message).addListener { peer.queued.decrementAndGet() }
         return SendResult.SENT
     }
