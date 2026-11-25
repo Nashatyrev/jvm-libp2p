@@ -16,6 +16,7 @@ import io.libp2p.example.dc.DcSlotMessageTopics
 import io.libp2p.example.dc.DcSlotMessageType
 import io.libp2p.example.dc.DcWithholdingAttack
 import io.libp2p.example.dc.peerGraph
+import io.libp2p.example.dc.seacast.LadderConfig
 import io.libp2p.pubsub.gossip.GossipParams
 import io.libp2p.pubsub.gossip.IWantPolicy
 import io.libp2p.quicsim.scenario.RegionalNetworkDescriptor.Companion.ContinentRegion
@@ -43,6 +44,8 @@ import kotlin.time.Duration.Companion.seconds
  *  - `subnets` (16), `aggregatesPerSubnet` (4; 1 models an ideal first-seen rule that lets only one
  *    aggregate per subnet travel)
  *  - `sigBytes` (2404; 1204 = bottom layer only, the top layer cached per validator)
+ *  - `aggregateProtocol` (gossip; seacast sends the aggregates over a SEACAST broadcast instead, with
+ *    `seacastRung` (17, the full ladder) and `seacastD` (8, its mesh degree); see [SeacastAggregates])
  *  - `attestAtMs` (3000), `aggregateAtMs` (6500), `aggregateKiB` (260), `aggregateParts` (1; N splits
  *    each aggregate into N gossip messages from one pool node, and prints when nodes hold all pieces)
  *  - `finalAtMs` (unset = the subnet aggregates are the end product; set = one merged proof of
@@ -52,6 +55,8 @@ import kotlin.time.Duration.Companion.seconds
  *  - `d` (8), `dLow` (3d/4 rounded), `dHigh` (3d/2), `dLazy` (6): gossip mesh degree
  *  - `attackFraction` (unset), `attackIHave` (heartbeat | eager), `attackSeed` (1): withholding attackers
  *  - `vpsSubnets` (2), `homeSubnets` (1), `weakHomeSubnets` (= homeSubnets; the 50/25 tier alone), `slotAttesters` (validators / 32)
+ *  - `tierValidators` (unset = `dc.validators` spread evenly over all nodes; otherwise validators per
+ *    node for pools, vps, upper-home, mid-home and home, comma separated, e.g. `7393,100,4,2,1`)
  */
 @Tag("simulation")
 class DcPqAttestationRunnerTest {
@@ -67,6 +72,12 @@ class DcPqAttestationRunnerTest {
         val aggregateAt = (prop("aggregateAtMs")?.toLong() ?: 6500).milliseconds
         val aggregateBytes = (prop("aggregateKiB")?.toInt() ?: 260) * 1024
         val aggregateParts = prop("aggregateParts")?.toInt() ?: 1
+        // "seacast": aggregates travel over a SEACAST broadcast next to gossip instead of over gossip.
+        val seacast = when (val p = prop("aggregateProtocol") ?: "gossip") {
+            "gossip" -> false
+            "seacast" -> true
+            else -> error("aggregateProtocol must be gossip or seacast, got $p")
+        }
         val finalAt = prop("finalAtMs")?.toLong()?.milliseconds
         val finalBytes = (prop("finalKiB")?.toInt() ?: 330) * 1024
         val background = prop("background") != "false"
@@ -98,14 +109,30 @@ class DcPqAttestationRunnerTest {
         val dLow = prop("dLow")?.toInt() ?: (d * 3 + 2) / 4
         val dHigh = prop("dHigh")?.toInt() ?: (d * 3 / 2)
         val dLazy = prop("dLazy")?.toInt() ?: 6
-        println("PQ attestations: gossip D=$d DLow=$dLow DHigh=$dHigh DLazy=$dLazy")
+        println(
+            "PQ attestations: gossip D=$d DLow=$dLow DHigh=$dHigh DLazy=$dLazy iwant=$iWantPolicy " +
+                "maxPublishedMessages=${System.getProperty("dc.maxPublishedMessages") ?: "1 (dc default)"} " +
+                "idontwant=${System.getProperty("dc.idontwant") != "false"}"
+        )
         val gossipParams = GossipParams.builder()
             .D(d).DLow(dLow).DHigh(dHigh).DLazy(dLazy).heartbeatInterval(700.millis)
+            // -Ddc.maxPublishedMessages=N: up to N messages per RPC (unset: the dc default of one).
+            .also { b -> System.getProperty("dc.maxPublishedMessages")?.toInt()?.let { b.maxPublishedMessages(it) } }
+            // -Ddc.idontwant=false: never send IDONTWANT (the size threshold is never reached).
+            .also { b -> if (System.getProperty("dc.idontwant") == "false") b.iDontWantMinMessageSizeThreshold(Int.MAX_VALUE) }
             .build()
             .copy(iWantPolicy = iWantPolicy)
 
         val nodeCount = 1000
-        val validatorsPerNode = validatorCount / nodeCount
+        val evenValidators = validatorCount / nodeCount
+        val tierValidators = prop("tierValidators")?.split(',')?.map { it.trim().toInt() }
+            ?.also { require(it.size == 5) { "tierValidators needs 5 values (pools,vps,upper,mid,home), got $it" } }
+            ?: List(5) { evenValidators }
+        val (poolValidators, vpsValidators, upperValidators, midValidators, homeValidators) = tierValidators
+        println(
+            "PQ attestations: validators per node pools/vps/upper/mid/home = ${tierValidators.joinToString("/")}, " +
+                "total ${poolValidators * 100 + vpsValidators * 600 + (upperValidators + midValidators + homeValidators) * 100}"
+        )
         val network = DcNetworkBuilder
             .world(
                 subnetCounts = mapOf(
@@ -126,7 +153,7 @@ class DcPqAttestationRunnerTest {
                     ContinentRegion.US_WEST to 0.2,
                 )
                 bandwidth = Bandwidths.FAST_DATACENTER
-                validators = validatorsPerNode
+                validators = poolValidators
                 peers = 200
                 allMessageSubnets(DcSlotMessageType.BLOB_COLUMN)
                 allMessageSubnets(DcSlotMessageType.FFG_ATTESTATION)
@@ -135,7 +162,7 @@ class DcPqAttestationRunnerTest {
                 name = "vps"
                 spreadOverRegions()
                 bandwidth = Bandwidths.VPS
-                validators = validatorsPerNode
+                validators = vpsValidators
                 peers = 100
                 randomMessageSubnets(DcSlotMessageType.BLOB_COLUMN, count = 16)
                 randomMessageSubnets(DcSlotMessageType.FFG_ATTESTATION, count = vpsSubnets)
@@ -144,7 +171,7 @@ class DcPqAttestationRunnerTest {
                 name = "upper-home"
                 spreadOverRegions()
                 bandwidth = DcLink(mbitPerSecond(200), mbitPerSecond(100))
-                validators = validatorsPerNode
+                validators = upperValidators
                 peers = 100
                 randomMessageSubnets(DcSlotMessageType.BLOB_COLUMN, count = 8)
                 randomMessageSubnets(DcSlotMessageType.FFG_ATTESTATION, count = homeSubnets)
@@ -153,7 +180,7 @@ class DcPqAttestationRunnerTest {
                 name = "mid-home"
                 spreadOverRegions()
                 bandwidth = DcLink(mbitPerSecond(100), mbitPerSecond(50))
-                validators = validatorsPerNode
+                validators = midValidators
                 peers = 100
                 randomMessageSubnets(DcSlotMessageType.BLOB_COLUMN, count = 8)
                 randomMessageSubnets(DcSlotMessageType.FFG_ATTESTATION, count = homeSubnets)
@@ -162,7 +189,7 @@ class DcPqAttestationRunnerTest {
                 name = "home"
                 spreadOverRegions()
                 bandwidth = DcLink(mbitPerSecond(50), mbitPerSecond(25))
-                validators = validatorsPerNode
+                validators = homeValidators
                 peers = 100
                 randomMessageSubnets(DcSlotMessageType.BLOB_COLUMN, count = 8)
                 randomMessageSubnets(DcSlotMessageType.FFG_ATTESTATION, count = weakHomeSubnets)
@@ -210,7 +237,7 @@ class DcPqAttestationRunnerTest {
         // published by one pool node. One config per aggregate, so the pieces share a publisher;
         // the configs are 1 ms apart only because a type's waves need distinct offsets.
         val aggregateCount = subnets * aggregatesPerSubnet
-        val segmentedAggregates = if (aggregateParts == 1) emptyList() else (0 until aggregateCount).map { i ->
+        val segmentedAggregates = if (aggregateParts == 1 || seacast) emptyList() else (0 until aggregateCount).map { i ->
             DcSlotMessageConfig(
                 type = DcSlotMessageType.AGGREGATES,
                 sizeBytes = (aggregateBytes + aggregateParts - 1) / aggregateParts,
@@ -241,7 +268,7 @@ class DcPqAttestationRunnerTest {
                 publisherSelection = DcPublisherSelection.RANDOM_VALIDATORS,
                 messagesPerSlot = subnets * aggregatesPerSubnet,
                 topics = DcSlotMessageTopics.Global
-            ).takeIf { aggregateParts == 1 },
+            ).takeIf { aggregateParts == 1 && !seacast },
             finalAt?.let {
                 DcSlotMessageConfig(
                     type = DcSlotMessageType.AGGREGATES,
@@ -263,6 +290,20 @@ class DcPqAttestationRunnerTest {
         )
 
         val config = DcScenarioRunnerTest.withStreamLanes(DcScenarioRunnerTest.withQuicStats(runConfig))
+        val seacastAggregates = if (!seacast) null else SeacastAggregates(
+            network = network,
+            graph = graph,
+            slotTimes = config.slotTimes,
+            publishOffset = aggregateAt,
+            aggregatesPerSlot = aggregateCount,
+            completeAt = config.completeAt,
+            config = LadderConfig(
+                rung = prop("seacastRung")?.toInt() ?: 17,
+                payloadBytes = aggregateBytes,
+                meshDegree = prop("seacastD")?.toInt() ?: 8
+            )
+        )
+        seacastAggregates?.let { println("PQ attestations: aggregates over SEACAST: ${it.describe()}") }
         val schedules = DcScenario.defaultMessageSchedules(network, config)
         // Withholding attackers: drawn from the whole network, except the aggregators of this run --
         // an aggregate whose only holder withholds it says nothing about the network.
@@ -287,7 +328,7 @@ class DcPqAttestationRunnerTest {
         val report = DcScenario.run(
             network = network,
             graph = graph,
-            config = config.copy(attack = attack),
+            config = config.copy(attack = attack, companionProgram = seacastAggregates?.let { it::programOf }),
             messageSchedules = schedules,
             onComplete = { factory, _ ->
                 if (attack != null) {
@@ -297,6 +338,7 @@ class DcPqAttestationRunnerTest {
             }
         )
         println(report)
+        seacastAggregates?.printArrival(config.warmupSlots, config.slotCount)
         if (aggregateParts > 1) printSegmentedAggregates(network, report, config.slotTimes, aggregateParts)
     }
 

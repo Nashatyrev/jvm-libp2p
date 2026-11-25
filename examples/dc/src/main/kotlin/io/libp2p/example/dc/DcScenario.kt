@@ -137,6 +137,11 @@ data class DcRunConfig(
     val attack: DcWithholdingAttack? = null,
     /** Keep every node's per-message IHAVE/IDONTWANT/IWANT timeline; see [DcAnnounceTimeline]. */
     val recordAnnounceTimeline: Boolean = false,
+    /**
+     * A second program to run on a node next to its gossip program, sharing its host and QUIC
+     * connections, e.g. another broadcast protocol carrying one message type. Null for none.
+     */
+    val companionProgram: ((SimNodeId) -> NodeProgram?)? = null,
     /** Every node sends each message type on a prioritized stream of its own, or null for one stream per peer. */
     val streamLanes: DcStreamLanes? = null,
     val randomSeed: Long = 0
@@ -236,6 +241,9 @@ class DcNodeProgramFactory<R>(
     val programs: List<DcNodeProgram> get() = nodePrograms
 
     override fun createNode(id: SimNodeId): NodeProgram =
+        createDcNode(id).let { dc -> config.companionProgram?.invoke(id)?.let { DcCompositeNodeProgram(dc, it) } ?: dc }
+
+    private fun createDcNode(id: SimNodeId): DcNodeProgram =
         DcNodeProgram(
             simNodeId = id,
             connectToNodeIds = dialTargets.getValue(id),
