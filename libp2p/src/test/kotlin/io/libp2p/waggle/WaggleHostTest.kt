@@ -271,7 +271,10 @@ class WaggleHostTest {
 
     @Test
     fun `metadata that does not fit the local shard is reported as invalid data`() {
-        val a = WaggleTestNode("wide", Waggle(), WaggleTransport.TCP_MPLEX, pieceCount = 16).also { nodes += it; it.start().get() }
+        val a = WaggleTestNode("wide", Waggle(), WaggleTransport.TCP_MPLEX, pieceCount = 16).also {
+            nodes += it
+            it.start().get()
+        }
         val b = node()
         val c = node()
         subscribe(a, b, c)

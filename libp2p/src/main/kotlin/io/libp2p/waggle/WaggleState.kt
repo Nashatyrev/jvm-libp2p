@@ -99,19 +99,14 @@ internal class WaggleState(
      * earlier one.
      *
      * @return `false` when the object was already cached and [shard] adds nothing to it
+     * @throws InvalidShardDataException when the cached shard cannot read the metadata of
+     *   [shard]; the cache is left unchanged
      */
     fun store(topic: WBytes, shard: Shard): Boolean {
         val objectId = shard.objectId
         val cache = local.getOrPut(topic) { lruMap() }
         val existing = cache[objectId]
-        val updated = when (existing) {
-            null -> true
-            else -> try {
-                existing.shard.metadata().update(shard.metadata().toBytes())
-            } catch (e: InvalidShardDataException) {
-                false
-            }
-        }
+        val updated = existing?.shard?.metadata()?.update(shard.metadata().toBytes()) ?: true
         cache[objectId] = LocalObject(shard, currentTimeMillis())
         return updated
     }

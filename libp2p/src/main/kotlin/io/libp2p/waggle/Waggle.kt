@@ -176,7 +176,9 @@ class Waggle @JvmOverloads constructor(
      *
      * The local node need not be subscribed to [topic]. Completes once the data is
      * queued for sending, not when it is delivered; fails with
-     * [WagglePublishException] when nothing was queued.
+     * [WagglePublishException] when nothing was queued, and with
+     * [InvalidShardDataException] when the previously published shard of the object
+     * cannot read the metadata of [shard].
      */
     fun publish(topic: WBytes, shard: Shard): CompletableFuture<Unit> = onEventThread {
         doPublish(topic, shard)
@@ -336,6 +338,7 @@ class Waggle @JvmOverloads constructor(
 
     private inner class SendStreamHandler(private val stream: Stream) : ChannelInboundHandlerAdapter() {
         private var ctx: ChannelHandlerContext? = null
+
         @Volatile private var topic: WBytes? = null
 
         override fun handlerAdded(ctx: ChannelHandlerContext) {
@@ -534,8 +537,12 @@ class Waggle @JvmOverloads constructor(
     private fun <T> runTask(task: () -> T): CompletableFuture<T> {
         val result = try {
             CompletableFuture.completedFuture(task())
+        } catch (e: WagglePublishException) {
+            CompletableFuture.failedFuture(e)
+        } catch (e: InvalidShardDataException) {
+            CompletableFuture.failedFuture(e)
         } catch (e: Exception) {
-            if (e !is WagglePublishException) logger.warn("Waggle task failed", e)
+            logger.warn("Waggle task failed", e)
             CompletableFuture.failedFuture(e)
         }
         drainEvents()

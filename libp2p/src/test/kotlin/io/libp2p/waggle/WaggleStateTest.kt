@@ -42,6 +42,15 @@ class WaggleStateTest {
     }
 
     @Test
+    fun `store of a shard the cached one cannot read fails and keeps the cache`() {
+        state.store(topic, obj(1, 0).shard())
+        val wide = BitmapObject(oid(1), pieceCount = 16).also { it.fill(listOf(0, 9)) }
+
+        assertThatThrownBy { state.store(topic, wide.shard()) }.isInstanceOf(InvalidShardDataException::class.java)
+        assertThat(state.reconcile(topic, conn1, peer, oid(1))!!.metadata).containsExactly(0b1)
+    }
+
+    @Test
     fun `store replaces the cached shard`() {
         state.store(topic, obj(1, 0, 1).shard())
         state.store(topic, obj(1, 0).shard())

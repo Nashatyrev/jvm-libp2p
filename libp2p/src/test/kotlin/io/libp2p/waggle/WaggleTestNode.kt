@@ -45,6 +45,9 @@ class WaggleTestNode(
     /** Failed publishes, from the republish logic. */
     val publishFailures = CopyOnWriteArrayList<Throwable>()
 
+    /** Received pieces the application could not read. */
+    val invalidPieces = CopyOnWriteArrayList<InvalidShardDataException>()
+
     /** Republish on [WaggleEvent.Received], as the interop harness does. */
     @Volatile
     var republish = true
@@ -108,13 +111,17 @@ class WaggleTestNode(
             try {
                 event.pieces?.let { obj.extend(it) }
             } catch (e: InvalidShardDataException) {
+                invalidPieces += e
                 return
             }
             val after = obj.metadataBytes()
             val republish = !before.contentEquals(after) || event.metadata?.contentEquals(after) == false
             if (republish) obj.shard() else null
         } ?: return
-        waggle.publish(event.topic, shard).exceptionally { publishFailures += it; null }
+        waggle.publish(event.topic, shard).exceptionally {
+            publishFailures += it
+            null
+        }
     }
 
     fun obj(topic: String, objectId: Long): BitmapObject = synchronized(objects) {
