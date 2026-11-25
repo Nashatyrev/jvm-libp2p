@@ -61,3 +61,14 @@ Pools have spare bandwidth, so fewer mesh peers only adds hops. Home nodes are l
 duplicates frees their downlink and cuts the tail.
 
 Caveats: one slot and one attacker draw per point; attack runs use a 300 KiB block (8 KiB above).
+
+
+Tier          Nodes  Down / up (Mbit/s)  Validators/node  Vote subnets
+
+Pools           100      10,000 / 10,000              800            16
+VPS             600         500 / 500                 800             2
+Upper home      100         200 / 100                 800             1
+Mid home        100         100 / 50                  800             1
+Home            100          50 / 25                  800             0
+
+Total         1,000                               800,000
