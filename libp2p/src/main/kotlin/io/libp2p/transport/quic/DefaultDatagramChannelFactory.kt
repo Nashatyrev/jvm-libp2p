@@ -48,7 +48,6 @@ class DefaultDatagramChannelFactory(
             .bind(0)
             .toCompletableFuture()
 
-
     override fun createServerChannel(
         bindAddress: SocketAddress,
         handler: ChannelHandler
@@ -60,6 +59,4 @@ class DefaultDatagramChannelFactory(
 
     override fun shutdown(): CompletableFuture<Unit> =
         workerGroup.shutdownGracefully().toVoidCompletableFuture()
-
-
 }

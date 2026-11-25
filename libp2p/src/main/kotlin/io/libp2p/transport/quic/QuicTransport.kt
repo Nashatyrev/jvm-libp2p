@@ -27,17 +27,12 @@ import io.libp2p.security.tls.getPublicKeyFromCert
 import io.libp2p.security.tls.verifyAndExtractPeerId
 import io.libp2p.transport.implementation.ConnectionOverNetty
 import io.libp2p.transport.implementation.NettyTransport
-import io.netty.bootstrap.Bootstrap
 import io.netty.buffer.AdaptiveByteBufAllocator
-import io.netty.buffer.ByteBufAllocator
 import io.netty.buffer.ByteBuf
+import io.netty.buffer.ByteBufAllocator
 import io.netty.channel.*
-import io.netty.channel.epoll.Epoll
-import io.netty.channel.epoll.EpollDatagramChannel
-import io.netty.channel.nio.NioIoHandler
-import io.netty.channel.socket.nio.NioDatagramChannel
-import io.netty.incubator.codec.quic.*
 import io.netty.handler.ssl.ClientAuth
+import io.netty.incubator.codec.quic.*
 import org.slf4j.LoggerFactory
 import java.net.InetSocketAddress
 import java.net.SocketAddress
@@ -155,7 +150,6 @@ class QuicTransport @JvmOverloads constructor(
 
         /** Netty's and quiche's maximum, and what this transport has always used. */
         private const val DEFAULT_CONNECTION_ID_LENGTH = 20
-
     }
 
     override val activeListeners: Int
@@ -257,8 +251,10 @@ class QuicTransport @JvmOverloads constructor(
 
                 connection.setMuxerSession(QuicMuxerSession(quicChannel, connection, allocator))
 
-                val peerCertificates = (quicChannel.sslEngine()
-                    ?: throw IllegalStateException("Missing QUIC SSL engine for client channel"))
+                val peerCertificates = (
+                    quicChannel.sslEngine()
+                        ?: throw IllegalStateException("Missing QUIC SSL engine for client channel")
+                    )
                     .session.peerCertificates
                 val remotePeerId = verifyAndExtractPeerId(peerCertificates)
                 if (remotePeerId != expectedPeerId) {
@@ -418,8 +414,10 @@ class QuicTransport @JvmOverloads constructor(
                         object : ChannelInboundHandlerAdapter() {
                             override fun channelActive(ctx: ChannelHandlerContext) {
                                 val quicChannel = connection.nettyChannel as QuicChannel
-                                val peerCertificates = (quicChannel.sslEngine()
-                                    ?: throw IllegalStateException("Missing QUIC SSL engine for server channel"))
+                                val peerCertificates = (
+                                    quicChannel.sslEngine()
+                                        ?: throw IllegalStateException("Missing QUIC SSL engine for server channel")
+                                    )
                                     .session.peerCertificates
                                 val remotePeerId = verifyAndExtractPeerId(peerCertificates)
                                 val remotePublicKey = getPublicKeyFromCert(peerCertificates)
@@ -482,11 +480,13 @@ class QuicTransport @JvmOverloads constructor(
             val stream = ch.newStreamBootstrap()
                 .type(QuicStreamType.BIDIRECTIONAL)
                 .option(ChannelOption.ALLOCATOR, allocator)
-                .handler(nettyInitializer {
-                    val stream = createStream(it.channel as QuicStreamChannel, connection, true)
-                    val streamHandler = multi.toStreamHandler()
-                    streamHandler.handleStream(stream).forward(controller)
-                })
+                .handler(
+                    nettyInitializer {
+                        val stream = createStream(it.channel as QuicStreamChannel, connection, true)
+                        val streamHandler = multi.toStreamHandler()
+                        streamHandler.handleStream(stream).forward(controller)
+                    }
+                )
                 .create()
                 .toCompletableFuture()
                 .thenApply {

@@ -22,7 +22,8 @@ public class QuicKuboTestJava {
     try {
       kuboPeerId = getKuboPeerId();
     } catch (ConnectException e) {
-      // CI starts a kubo daemon first (install-run-ipfs.sh), so there a missing daemon is a failure;
+      // CI starts a kubo daemon first (install-run-ipfs.sh), so there a missing daemon is a
+      // failure;
       // elsewhere the test needs one started by hand (`ipfs daemon`) and is skipped without it.
       Assumptions.assumeTrue(
           "true".equalsIgnoreCase(System.getenv("CI")),

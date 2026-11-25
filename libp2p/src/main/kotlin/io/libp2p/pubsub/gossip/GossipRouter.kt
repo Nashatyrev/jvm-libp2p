@@ -104,7 +104,8 @@ open class GossipRouter(
     messageFactory,
     seenMessages,
     messageValidator
-), PartialMessagesPeerFeedback {
+),
+    PartialMessagesPeerFeedback {
 
     // The idea behind choosing these specific default values for acceptRequestsWhitelist was
     // - from one side are pretty small and safe: peer unlikely be able to drop its score to `graylist`
@@ -166,6 +167,7 @@ open class GossipRouter(
     }
 
     val gossipExtensionsState = GossipExtensionsState(gossipExtensionsConfig)
+
     @Suppress("UNCHECKED_CAST")
     private val partialMessagesHandler = partialMessagesHandler as PartialMessagesHandler<Any?>?
     private val partialTopicOptions = mutableMapOf<Topic, PartialTopicOptions>()
@@ -840,7 +842,7 @@ open class GossipRouter(
                     selectPeersForOutboundBroadcastingInFloodPublish(msg)
                 } else {
                     selectPeersForOutboundBroadcasting(msg)
-            }
+                }
 
             mCache += msg
             if (peers.isNotEmpty()) {
@@ -1098,13 +1100,13 @@ open class GossipRouter(
         }
         if (partialPeers.isNotEmpty()) {
             localPartialGroups.forEach { (key, group) ->
-                    partialMessagesHandler?.onEmitGossip(
-                        topic,
-                        key.groupId.array.copyOf(),
-                        partialPeers.map { it.peerId },
-                        group.peerStates.toMap()
-                    )
-                }
+                partialMessagesHandler?.onEmitGossip(
+                    topic,
+                    key.groupId.array.copyOf(),
+                    partialPeers.map { it.peerId },
+                    group.peerStates.toMap()
+                )
+            }
         }
     }
 

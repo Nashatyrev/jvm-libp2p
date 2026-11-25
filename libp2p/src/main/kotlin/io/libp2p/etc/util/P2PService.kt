@@ -5,10 +5,10 @@ import io.libp2p.core.PeerId
 import io.libp2p.core.Stream
 import io.libp2p.etc.types.submitAsync
 import io.libp2p.etc.types.toVoidCompletableFuture
+import io.netty.buffer.ByteBuf
 import io.netty.channel.ChannelFuture
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelInboundHandlerAdapter
-import io.netty.buffer.ByteBuf
 import io.netty.util.ReferenceCountUtil
 import org.slf4j.LoggerFactory
 import pubsub.pb.Rpc

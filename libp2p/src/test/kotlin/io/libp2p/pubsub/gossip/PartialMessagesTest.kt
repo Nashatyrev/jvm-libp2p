@@ -6,13 +6,13 @@ import io.libp2p.etc.types.seconds
 import io.libp2p.pubsub.NoPeersForOutboundMessageException
 import io.libp2p.pubsub.PubsubProtocol
 import io.libp2p.pubsub.Topic
+import io.netty.handler.logging.LogLevel
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.Arguments
 import org.junit.jupiter.params.provider.MethodSource
-import io.netty.handler.logging.LogLevel
 import pubsub.pb.Rpc
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
@@ -393,9 +393,11 @@ class PartialMessagesTest : GossipTestsBase() {
         supportsSendingPartial: Boolean = true
     ): Rpc.RPC =
         Rpc.RPC.newBuilder()
-            .setControl(Rpc.ControlMessage.newBuilder().setExtensions(
-                Rpc.ControlExtensions.newBuilder().setPartialMessages(true)
-            ))
+            .setControl(
+                Rpc.ControlMessage.newBuilder().setExtensions(
+                    Rpc.ControlExtensions.newBuilder().setPartialMessages(true)
+                )
+            )
             .addSubscriptions(
                 Rpc.RPC.SubOpts.newBuilder()
                     .setTopicid(topic)
