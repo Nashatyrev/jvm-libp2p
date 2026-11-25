@@ -157,13 +157,17 @@ class WaggleTestNode(
 
         fun freeUdpPort() = DatagramSocket(0).use { it.localPort }
 
-        fun waitFor(timeoutMillis: Long = 10_000, description: String = "condition", predicate: () -> Boolean) {
+        fun waitFor(timeoutMillis: Long = 10_000, description: String = "condition", predicate: () -> Boolean) =
+            waitFor(timeoutMillis, { description }, predicate)
+
+        /** Waits for [predicate]; [description] is evaluated on timeout, so it can report the final state. */
+        fun waitFor(timeoutMillis: Long, description: () -> String, predicate: () -> Boolean) {
             val deadline = System.currentTimeMillis() + timeoutMillis
             while (System.currentTimeMillis() < deadline) {
                 if (predicate()) return
                 Thread.sleep(20)
             }
-            if (!predicate()) throw TimeoutException("Timeout waiting for $description")
+            if (!predicate()) throw TimeoutException("Timeout waiting for ${description()}")
         }
     }
 }
