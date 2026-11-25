@@ -1,0 +1,226 @@
+package playground
+
+import io.libp2p.etc.types.millis
+import io.libp2p.example.dc.Bandwidths
+import io.libp2p.example.dc.Bandwidths.mbitPerSecond
+import io.libp2p.example.dc.DcLink
+import io.libp2p.example.dc.DcNetworkBuilder
+import io.libp2p.example.dc.DcRunConfig
+import io.libp2p.example.dc.DcScenario
+import io.libp2p.example.dc.DcSlotMessage
+import io.libp2p.example.dc.DcSlotMessageConfig
+import io.libp2p.example.dc.DcSlotMessageSchedule
+import io.libp2p.example.dc.DcSlotMessageTopics
+import io.libp2p.example.dc.DcSlotMessageType
+import io.libp2p.example.dc.peerGraph
+import io.libp2p.example.dc.proofbroadcast.DcProofAggregate
+import io.libp2p.example.dc.proofbroadcast.DcProofBroadcast
+import io.libp2p.pubsub.gossip.GossipParams
+import io.libp2p.waggle.proofbroadcast.ProofBroadcastConfig
+import org.junit.jupiter.api.Tag
+import org.junit.jupiter.api.Test
+import java.io.File
+import kotlin.random.Random
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+
+/**
+ * Committee proofs spread over the whole network, as in Kamil Salakhiev's leansim report
+ * "Propagating committee proofs: four strategies compared" (kamilsa/leansim, 23 Nov 2026), to
+ * check that this simulator reproduces its numbers for two of the strategies:
+ *  - `gossip`: the whole proof as one message on a global gossip topic
+ *  - `waggle`: 64 Merkle pieces on Waggle, the root signature only while a peer may lack it,
+ *    as specified by the leanVM proof broadcast EIP draft ([DcProofBroadcast])
+ *
+ * The network follows the report's: about 18% supernodes at 1 Gbit/s both ways and the rest at
+ * 50 Mbit/s up and 100 down, ~34 connections per host. Latency is this simulator's continent
+ * matrix, not the report's country one. `committees x copies` producers, distinct hosts, 85% of
+ * them supernodes (54 of 64 in the report), each release a different random proof at the same
+ * instant; nothing else is sent.
+ *
+ * Metrics, as in the report: a host is *ready* once it holds a complete proof of every committee
+ * (its own counts); p50/p95/p99/last over all hosts, in seconds from the release, and hosts ready
+ * by 4 s. *MB sent per host* is UDP bytes here (the report counts bytes written to QUIC streams),
+ * and *x one copy* divides it by one transfer of every proof to every other host.
+ *
+ * ```
+ * ./gradlew :examples:dc:simulation --tests "*DcProofPropagationRunnerTest*" -Ddc.proof.mode=waggle -Ddc.proof.copies=4
+ * ```
+ *
+ * Switches (all `-Ddc.proof.*`): `mode` (gossip | waggle), `nodes` (3713), `superFraction` (0.181),
+ * `peers` (34), `committees` (16), `copies` (4), `proofBytes` (200000), `releaseMs` (1000, into
+ * the slot), `d`/`dLow`/`dHigh` (8/4/12, the report's mesh-8 setting), `heartbeatMs` (700),
+ * `headerCheckMs` (0), `pushPeers` (2), `seed` (42), `out` (CSV of per-host ready times).
+ */
+@Tag("simulation")
+class DcProofPropagationRunnerTest {
+
+    private fun prop(name: String): String? = System.getProperty("dc.proof.$name")
+
+    @Test
+    fun `proof propagation`() {
+        val mode = prop("mode") ?: "waggle"
+        require(mode == "gossip" || mode == "waggle") { "mode must be gossip or waggle, got $mode" }
+        val nodeCount = prop("nodes")?.toInt() ?: 3713
+        val superCount = Math.round(nodeCount * (prop("superFraction")?.toDouble() ?: 0.181)).toInt()
+        val peers = prop("peers")?.toInt() ?: 34
+        val committees = prop("committees")?.toInt() ?: 16
+        val copies = prop("copies")?.toInt() ?: 4
+        val proofBytes = prop("proofBytes")?.toInt() ?: 200_000
+        val release = (prop("releaseMs")?.toLong() ?: 1000).milliseconds
+        val d = prop("d")?.toInt() ?: 8
+        val dLow = prop("dLow")?.toInt() ?: 4
+        val dHigh = prop("dHigh")?.toInt() ?: 12
+        val heartbeat = prop("heartbeatMs")?.toLong() ?: 700
+        val headerCheck = (prop("headerCheckMs")?.toLong() ?: 0).milliseconds
+        val seed = prop("seed")?.toLong() ?: 42
+
+        val gossipParams = GossipParams.builder().D(d).DLow(dLow).DHigh(dHigh).heartbeatInterval(heartbeat.millis)
+            // a whole proof must fit one message
+            .maxGossipMessageSize(proofBytes + 64 * 1024)
+            .build()
+        val network = DcNetworkBuilder.world(randomSeed = seed)
+            .defaults {
+                this.gossipParams = gossipParams
+                this.peers = peers
+            }
+            .addGroup(count = superCount) {
+                name = "supernodes"
+                spreadOverRegions()
+                bandwidth = Bandwidths.DATACENTER
+            }
+            .addGroup(count = nodeCount - superCount) {
+                name = "regular"
+                spreadOverRegions()
+                bandwidth = DcLink(download = mbitPerSecond(100), upload = mbitPerSecond(50))
+            }
+            .build()
+        val graph = network.peerGraph(minPeersPerSubnet = 1, randomSeed = seed)
+
+        // Producers: distinct hosts, 85% supernodes
+        val random = Random(seed)
+        val supers = network.nodes.filter { it.groupName == "supernodes" }.map { it.simNodeId }.shuffled(random)
+        val regular = network.nodes.filter { it.groupName == "regular" }.map { it.simNodeId }.shuffled(random)
+        val proofCount = committees * copies
+        val fromSupers = minOf(supers.size, Math.round(proofCount * 0.85).toInt())
+        val producers = (supers.take(fromSupers) + regular.take(proofCount - fromSupers)).shuffled(random)
+
+        val aggregateConfig = DcSlotMessageConfig(
+            type = DcSlotMessageType.AGGREGATES,
+            sizeBytes = proofBytes,
+            publishOffset = release,
+            messagesPerSlot = proofCount,
+            topics = DcSlotMessageTopics.Global
+        )
+        // The dc runner needs a gossip message to schedule the run around: one tiny one at the
+        // release, in both modes, so that both run the same length
+        val marker = DcSlotMessageConfig(
+            type = DcSlotMessageType.BLOCK,
+            sizeBytes = 256,
+            publishOffset = release,
+            topics = DcSlotMessageTopics.Global
+        )
+        val runConfig = DcRunConfig(
+            slotCount = 1,
+            warmupSlots = 0,
+            messages = if (mode == "gossip") listOf(marker, aggregateConfig) else listOf(marker),
+            settle = (System.getProperty("dc.settleSeconds")?.toInt() ?: 15).seconds
+        )
+        val releaseAt = runConfig.slotTimes[0] + release
+        // aggregate i: committee i % committees, copy i / committees
+        val markerSchedule = DcSlotMessageSchedule(
+            runConfig.slotTimes,
+            marker,
+            listOf(DcSlotMessage(id = 0, slotIndex = 0, indexInSlot = 0, publisherNodeId = producers[0], type = DcSlotMessageType.BLOCK))
+        )
+        val schedules = listOf(markerSchedule) + if (mode == "gossip") {
+            val messages = (0 until proofCount).map { i ->
+                DcSlotMessage(id = i, slotIndex = 0, indexInSlot = i, publisherNodeId = producers[i], type = DcSlotMessageType.AGGREGATES)
+            }
+            listOf(DcSlotMessageSchedule(runConfig.slotTimes, aggregateConfig, messages))
+        } else {
+            emptyList()
+        }
+        val waggle = if (mode != "waggle") null else DcProofBroadcast(
+            nodeCount = network.nodeCount,
+            aggregates = (0 until proofCount).map { i ->
+                DcProofAggregate.create(i, i % committees, i / committees, copies, producers[i], releaseAt, 0, proofBytes, seed)
+            },
+            completeAt = runConfig.completeAt,
+            config = ProofBroadcastConfig(pushPeers = prop("pushPeers")?.toInt() ?: 2),
+            headerVerification = headerCheck,
+            seed = seed
+        )
+
+        println(
+            "Proof propagation [$mode]: ${network.nodeCount} hosts ($superCount supernodes), ~$peers peers, " +
+                "$committees committees x $copies proofs of $proofBytes B released at $release into the slot; " +
+                if (mode == "gossip") "gossip D=$d/$dLow/$dHigh heartbeat=${heartbeat}ms" else waggle!!.describe()
+        )
+        val report = DcScenario.run(
+            network = network,
+            graph = graph,
+            config = runConfig.copy(companionProgram = waggle?.let { it::programOf }),
+            messageSchedules = schedules
+        )
+
+        // When each host held each proof, in seconds from the release
+        val arrival: (Int, Int) -> Double? = if (waggle != null) {
+            { node, i -> waggle.completedAt(node, i)?.let { (it - releaseAt).inWholeMicroseconds / 1e6 } }
+        } else {
+            val (published, deliveries) = report.rawMessages.getValue(DcSlotMessageType.AGGREGATES)
+            val publishedAt = published.associate { it.message.id to it.publishedAt }
+            val table = HashMap<Long, Double>()
+            published.forEach { table[it.message.publisherNodeId.toLong() * proofCount + it.message.id] = (it.publishedAt - releaseAt).inWholeMicroseconds / 1e6 }
+            deliveries.forEach { dl ->
+                val at = publishedAt.getValue(dl.messageId) + dl.latency - releaseAt
+                table.merge(dl.receiverNodeId.toLong() * proofCount + dl.messageId, at.inWholeMicroseconds / 1e6, ::minOf)
+            }
+            ({ node, i -> table[node.toLong() * proofCount + i] })
+        }
+
+        val readyByNode = network.nodes.map { node ->
+            (0 until committees).map { c -> (0 until copies).mapNotNull { k -> arrival(node.simNodeId, k * committees + c) }.minOrNull() }
+                .let { perCommittee -> if (perCommittee.any { it == null }) null else perCommittee.maxOf { it!! } }
+        }
+        val deliveries = network.nodes.sumOf { node -> (0 until proofCount).count { i -> producers[i] != node.simNodeId && arrival(node.simNodeId, i) != null } }
+        val possible = network.nodeCount * proofCount - proofCount
+        val oneCopyMb = proofCount * proofBytes.toDouble() * (network.nodeCount - 1) / network.nodeCount / 1e6
+        val sentMb = report.traffic.overall.avgBytesSentPerNode / 1e6
+
+        fun summary(label: String, ready: List<Double?>, sent: Double): String {
+            val sorted = ready.filterNotNull().sorted()
+            fun pct(q: Double) = if (sorted.isEmpty()) Double.NaN else sorted[minOf(sorted.size - 1, (q * sorted.size).toInt())]
+            return "%-10s ready %d/%d  p50=%.3f p95=%.3f p99=%.3f last=%.3f s  by4=%d  MB sent/host=%.2f (x%.2f one copy)".format(
+                label, sorted.size, ready.size, pct(0.5), pct(0.95), pct(0.99), sorted.lastOrNull() ?: Double.NaN,
+                sorted.count { it <= 4.0 }, sent, sent / oneCopyMb
+            )
+        }
+        println("=== Proof propagation [$mode] copies=$copies seed=$seed: deliveries $deliveries/$possible, one copy = %.2f MB/host".format(oneCopyMb))
+        println(summary("all", readyByNode, sentMb))
+        listOf("supernodes", "regular").forEach { group ->
+            val ids = network.nodes.filter { it.groupName == group }.map { it.simNodeId }
+            val groupSent = (report.traffic.perGroup[group]?.avgBytesSentPerNode ?: Double.NaN) / 1e6
+            println(summary(group, ids.map { readyByNode[it] }, groupSent))
+        }
+        if (waggle != null) {
+            fun avg(a: java.util.concurrent.atomic.AtomicLongArray) = (0 until a.length()).sumOf { a.get(it) }.toDouble() / a.length()
+            println(
+                "waggle: app bytes sent/host=%.2f MB, headers sent/host=%.1f received/host=%.1f, pushed/host=%.0f served/host=%.0f requests/host=%.0f duplicate chunks/host=%.1f, penalties=%d".format(
+                    avg(waggle.bytesSent) / 1e6, avg(waggle.headersSent), avg(waggle.headersReceived), avg(waggle.chunksPushed),
+                    avg(waggle.chunksServed), avg(waggle.requestsSent), avg(waggle.duplicateChunks),
+                    (0 until waggle.penalties.length()).sumOf { waggle.penalties.get(it) }
+                )
+            )
+        } else {
+            println("gossip: publish bytes sent/host=%.2f MB, all gossip bytes sent/host=%.2f MB".format(report.gossipPublishBytesSent / 1e6 / network.nodeCount, report.gossipBytesSent / 1e6 / network.nodeCount))
+        }
+        prop("out")?.let { path ->
+            File(path).also { it.parentFile?.mkdirs() }.printWriter().use { w ->
+                w.println("node,group,ready_s")
+                network.nodes.forEach { w.println("${it.simNodeId},${it.groupName},${readyByNode[it.simNodeId] ?: ""}") }
+            }
+            println("Per-host ready times written to $path")
+        }
+    }
+}

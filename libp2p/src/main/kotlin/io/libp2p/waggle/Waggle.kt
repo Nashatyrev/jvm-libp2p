@@ -82,7 +82,9 @@ class Waggle @JvmOverloads constructor(
     val config: WaggleConfig = WaggleConfig(),
     private val executor: ScheduledExecutorService = defaultExecutor(),
     private val random: Random = Random(),
-    currentTimeMillis: () -> Long = System::currentTimeMillis
+    currentTimeMillis: () -> Long = System::currentTimeMillis,
+    /** The monotonic clock of [scheduler], in nanoseconds; a simulator passes its own. */
+    private val nanoTime: () -> Long = System::nanoTime
 ) : ProtocolBinding<Unit>, ConnectionHandler {
 
     override val protocolDescriptor = ProtocolDescriptor(PROTOCOL_ID)
@@ -178,7 +180,7 @@ class Waggle @JvmOverloads constructor(
 
     /** The scheduler of the Waggle event thread. */
     val scheduler: WaggleScheduler = object : WaggleScheduler {
-        override fun nanoTime() = System.nanoTime()
+        override fun nanoTime() = this@Waggle.nanoTime()
         override fun schedule(delayNanos: Long, task: () -> Unit): ScheduledFuture<*> =
             executor.schedule({ onEventThread(task) }, delayNanos, TimeUnit.NANOSECONDS)
         override fun execute(task: () -> Unit) {
