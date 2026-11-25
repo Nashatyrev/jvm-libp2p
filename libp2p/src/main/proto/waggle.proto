@@ -1,0 +1,18 @@
+// Waggle wire format: https://github.com/libp2p/specs/pull/732 (pubsub/waggle.md)
+//
+// A subscriber opens one `/waggle/1.0` stream per topic and writes a single
+// TopicSubscription. The other side then writes a sequence of ObjectPieces on
+// that stream. Every message is prefixed with its unsigned varint length.
+syntax = "proto2";
+
+package waggle.pb;
+
+message TopicSubscription {
+  required bytes topicID = 1;
+}
+
+message ObjectPieces {
+  required bytes objectID = 2;
+  optional bytes piecesMetadata = 3;
+  optional bytes pieces = 4;
+}
