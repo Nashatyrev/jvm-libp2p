@@ -51,6 +51,9 @@ class ProofBroadcast(
         var bytesSent = 0L
         var bytesReceived = 0L
         var sendErrors = 0L
+
+        /** Requested chunks not served, and pushes not made, as the send queue to the peer was long. */
+        var chunksHeldBack = 0L
         var aggregatesCompleted = 0L
         var aggregatesIncomplete = 0L
         val penalties = mutableMapOf<String, Long>()
@@ -446,6 +449,10 @@ class ProofBroadcast(
         if (send.isNotEmpty() && peers[peerId]?.sender == true) {
             val have = aggregate.have()
             for (index in send) {
+                if (!roomForChunk(peerId)) {
+                    stats.chunksHeldBack++
+                    continue
+                }
                 if (!aggregate.send(peerId, have, null, index)) break
                 stats.chunksServed++
             }
@@ -613,6 +620,8 @@ class ProofBroadcast(
         }
         return outstanding
     }
+
+    private fun roomForChunk(peerId: PeerId) = config.maxQueuedForChunks.let { it == null || channel.queued(peerId) < it }
 
     private fun penalize(peerId: PeerId, id: AggregateId?, reason: String) {
         if (id != null) {
@@ -869,6 +878,11 @@ class ProofBroadcast(
             while (true) {
                 val candidate = candidates.filter { it.remainingPushes > 0 && !it.skip.has(index) }.minByOrNull { it.queued } ?: return false
                 candidate.skip = candidate.skip or bit(index)
+                if (!roomForChunk(candidate.peerId)) {
+                    stats.chunksHeldBack++
+                    candidate.remainingPushes = 0
+                    continue
+                }
                 // If the chunk can't be sent to the peer, it is pushed to another one instead
                 if (send(candidate.peerId, have, null, index)) {
                     stats.chunksPushed++

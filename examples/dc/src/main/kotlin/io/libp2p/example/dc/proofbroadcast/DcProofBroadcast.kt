@@ -107,6 +107,7 @@ class DcProofBroadcast(
     val requestsRetried = AtomicLongArray(nodeCount)
     val announcementsSent = AtomicLongArray(nodeCount)
     val sendErrors = AtomicLongArray(nodeCount)
+    val chunksHeldBack = AtomicLongArray(nodeCount)
     val validChunks = AtomicLongArray(nodeCount)
     val duplicateChunks = AtomicLongArray(nodeCount)
     val penalties = AtomicLongArray(nodeCount)
@@ -161,6 +162,7 @@ class DcProofBroadcast(
                     requestsRetried.set(simNodeId, s.requestsRetried)
                     announcementsSent.set(simNodeId, s.announcementsSent)
                     sendErrors.set(simNodeId, s.sendErrors)
+                    chunksHeldBack.set(simNodeId, s.chunksHeldBack)
                     validChunks.set(simNodeId, s.chunksReceived["valid"] ?: 0)
                     duplicateChunks.set(simNodeId, s.chunksReceived["duplicate"] ?: 0)
                     penalties.set(simNodeId, s.penalties.values.sum())
@@ -213,7 +215,8 @@ class DcProofBroadcast(
         "header check $headerVerification" +
         (if (config.alignAnnouncements) ", aligned announcements" else "") +
         (if (config.requestLeastBusyPeer) ", requests to the least busy peer" else "") +
-        ", at most $queueLimit messages queued per connection"
+        ", at most $queueLimit messages queued per connection" +
+        (config.maxQueuedForChunks?.let { ", chunks sent while fewer than $it messages are queued" } ?: "")
 
     companion object {
         const val TOPIC = "/eth2/00000000/beacon_aggregate_and_proof/ssz_snappy"

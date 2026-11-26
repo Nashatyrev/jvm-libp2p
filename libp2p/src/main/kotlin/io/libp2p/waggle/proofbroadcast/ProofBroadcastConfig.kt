@@ -30,6 +30,9 @@ import java.util.concurrent.CompletableFuture
  *   rather than one per aggregate, so that the announcements of several aggregates leave together
  * @param requestLeastBusyPeer among the peers a chunk can be requested from, prefer those with the
  *   fewest requests outstanding over all aggregates, so that peers that serve fast get more of them
+ * @param maxQueuedForChunks when set, a chunk is served or pushed to a peer only while fewer
+ *   messages than this wait in the send queue to that peer: a request that cannot be served
+ *   right away is ignored, as the requester will ask another peer once it times out
  */
 data class ProofBroadcastConfig(
     val pushPeers: Int = 2,
@@ -46,7 +49,8 @@ data class ProofBroadcastConfig(
     val cleanUpInterval: Duration = Duration.ofSeconds(1),
     val cacheEncodedPieces: Boolean = true,
     val alignAnnouncements: Boolean = false,
-    val requestLeastBusyPeer: Boolean = false
+    val requestLeastBusyPeer: Boolean = false,
+    val maxQueuedForChunks: Int? = null
 )
 
 /** The outcome of the checks of a header. */
