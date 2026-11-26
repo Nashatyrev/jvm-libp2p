@@ -1,5 +1,7 @@
 package io.libp2p.waggle
 
+import com.google.protobuf.CodedOutputStream
+import com.google.protobuf.MessageLite
 import io.libp2p.core.Connection
 import io.libp2p.core.ConnectionHandler
 import io.libp2p.core.P2PChannel
@@ -13,8 +15,6 @@ import io.libp2p.etc.types.toProtobuf
 import io.libp2p.etc.types.toWBytes
 import io.libp2p.etc.util.netty.mux.RemoteWriteClosed
 import io.libp2p.etc.util.netty.protobuf.LimitedProtobufVarint32FrameDecoder
-import com.google.protobuf.CodedOutputStream
-import com.google.protobuf.MessageLite
 import io.netty.buffer.ByteBuf
 import io.netty.buffer.ByteBufAllocator
 import io.netty.buffer.CompositeByteBuf
