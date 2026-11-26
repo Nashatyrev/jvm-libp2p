@@ -98,6 +98,9 @@ class ProofBroadcast(
     private var wakeAt = Long.MAX_VALUE
     private var nextCleanUp = 0L
 
+    /** When announcements were last flushed, with [ProofBroadcastConfig.alignAnnouncements]. */
+    private var lastAnnouncementFlush: Long? = null
+
     /** Connects the engine to its topic; to be called once, before any other call. */
     fun attach(channel: WaggleTopicChannel) {
         check(!attached) { "Already attached" }
@@ -579,18 +582,36 @@ class ProofBroadcast(
 
     private fun flushAnnouncements() {
         val now = now()
+        var flushed = false
         for (aggregate in aggregates.values) {
             if (aggregate.announcementPending && aggregate.announcementDue(now)) {
                 aggregate.announcementPending = false
                 aggregate.lastAnnounced = now
                 aggregate.announce()
+                flushed = true
             }
         }
+        if (flushed && config.alignAnnouncements) lastAnnouncementFlush = now
     }
 
     private fun requestMissingChunks() {
         val now = now()
-        aggregates.values.forEach { it.requestMissingChunks(now) }
+        val busy = if (config.requestLeastBusyPeer) outstandingRequests(now) else null
+        aggregates.values.forEach { it.requestMissingChunks(now, busy) }
+    }
+
+    /** The requests outstanding with each peer, over all aggregates. */
+    private fun outstandingRequests(now: Long): MutableMap<PeerId, Int> {
+        val outstanding = mutableMapOf<PeerId, Int>()
+        for (aggregate in aggregates.values) {
+            if (!aggregate.requestsChunks()) continue
+            val timeout = aggregate.requestTimeout()
+            for (chunk in aggregate.chunks) {
+                val from = (chunk as? Chunk.Unknown)?.requestedFrom ?: continue
+                if (now - chunk.requestedAt < timeout) outstanding.merge(from, 1, Int::plus)
+            }
+        }
+        return outstanding
     }
 
     private fun penalize(peerId: PeerId, id: AggregateId?, reason: String) {
@@ -701,10 +722,12 @@ class ProofBroadcast(
 
         fun heldHeader() = (header as? HeaderState.Held)?.signedHeader
 
-        fun announcementDue(now: Long) = complete || lastAnnounced.let { it == null || now - it >= announceInterval }
+        private val announcedAt get() = if (config.alignAnnouncements) lastAnnouncementFlush else lastAnnounced
+
+        fun announcementDue(now: Long) = complete || announcedAt.let { it == null || now - it >= announceInterval }
 
         fun nextWake(now: Long): Long? {
-            val announceAt = lastAnnounced?.takeIf { announcementPending && !announcementDue(now) }?.plus(announceInterval)
+            val announceAt = announcedAt?.takeIf { announcementPending && !announcementDue(now) }?.plus(announceInterval)
             val headerTimeoutAt = (header as? HeaderState.Verifying)?.let { it.since + headerVerificationTimeout }
             return listOfNotNull(announceAt, headerTimeoutAt, nextRequestAt(now)).minOrNull()
         }
@@ -880,7 +903,7 @@ class ProofBroadcast(
          * each from one peer, the rarest first, and again from another peer once the request
          * timed out. While we hold no header, a single chunk is requested: it brings the header.
          */
-        fun requestMissingChunks(now: Long) {
+        fun requestMissingChunks(now: Long, busy: MutableMap<PeerId, Int>?) {
             if (!requestsChunks() || now - trackedSince < requestDelay) return
             requestRetryAt = null
             val holdsHeader = header is HeaderState.Held
@@ -918,8 +941,9 @@ class ProofBroadcast(
                 val timedOut = (chunks[index] as? Chunk.Unknown)?.requestedFrom
                 val chosen = candidates
                     .filter { it.outstanding < config.maxRequestsPerPeer && it.has.has(index) }
-                    .minWithOrNull(compareBy<RequestCandidate>({ it.peerId == timedOut }, { it.outstanding })) ?: continue
+                    .minWithOrNull(compareBy<RequestCandidate>({ it.peerId == timedOut }, { it.outstanding }, { busy?.get(it.peerId) ?: 0 })) ?: continue
                 chosen.outstanding++
+                busy?.merge(chosen.peerId, 1, Int::plus)
                 chosen.request = chosen.request or bit(index)
                 requests++
             }

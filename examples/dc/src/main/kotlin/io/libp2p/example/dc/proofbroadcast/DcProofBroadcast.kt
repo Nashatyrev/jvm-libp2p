@@ -209,7 +209,9 @@ class DcProofBroadcast(
     fun describe() = "${aggregates.size} aggregates of ${aggregates.first().proofBytes} B in ${ProofChunks.TOTAL_PROOF_CHUNKS} chunks " +
         "from ${aggregates.map { it.producer }.distinct().size} producers; push ${config.pushPeers} peers for ${config.pushPhase.toMillis()} ms, " +
         "announce every ${config.announceInterval.toMillis()} ms, requests from ${config.requestDelay.toMillis()} ms, " +
-        "header check $headerVerification"
+        "header check $headerVerification" +
+        (if (config.alignAnnouncements) ", aligned announcements" else "") +
+        (if (config.requestLeastBusyPeer) ", requests to the least busy peer" else "")
 
     companion object {
         const val TOPIC = "/eth2/00000000/beacon_aggregate_and_proof/ssz_snappy"

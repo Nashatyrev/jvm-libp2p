@@ -26,6 +26,10 @@ import java.util.concurrent.CompletableFuture
  * @param cacheEncodedPieces keep each chunk's encoded pieces, with and without the header, for
  *   the next peer it is sent to (Lighthouse does); `false` encodes on every send, which a
  *   simulator of thousands of nodes needs to keep its memory in check
+ * @param alignAnnouncements announce every aggregate on one shared [announceInterval] clock
+ *   rather than one per aggregate, so that the announcements of several aggregates leave together
+ * @param requestLeastBusyPeer among the peers a chunk can be requested from, prefer those with the
+ *   fewest requests outstanding over all aggregates, so that peers that serve fast get more of them
  */
 data class ProofBroadcastConfig(
     val pushPeers: Int = 2,
@@ -40,7 +44,9 @@ data class ProofBroadcastConfig(
     val maxPendingPieces: Int = ProofChunks.TOTAL_PROOF_CHUNKS,
     val headerVerificationTimeout: Duration = Duration.ofSeconds(2),
     val cleanUpInterval: Duration = Duration.ofSeconds(1),
-    val cacheEncodedPieces: Boolean = true
+    val cacheEncodedPieces: Boolean = true,
+    val alignAnnouncements: Boolean = false,
+    val requestLeastBusyPeer: Boolean = false
 )
 
 /** The outcome of the checks of a header. */
