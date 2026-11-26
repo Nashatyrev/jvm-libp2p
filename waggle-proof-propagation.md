@@ -14,6 +14,21 @@ The Waggle side is `io.libp2p.waggle.proofbroadcast.ProofBroadcast` (branch `wag
 a port of the Lighthouse implementation (kamilsa/lighthouse `leanvm-proof-broadcast`) on top of an
 application-driven Waggle topic. The runner is `DcProofPropagationRunnerTest`.
 
+## In short
+
+- **Gossip** run cold (proofs in the first slot) matches Kamil within 0.1-0.2 s. One warm-up round
+  of the same load makes it 0.6-0.8 s faster than his.
+- **Waggle** at first matched only with one proof per committee and fell 2.3 s behind with four.
+  The cause was ours, not the protocol's: each small message left in a packet of its own, and
+  deep send queues behind 50 Mbit/s uplinks served chunks after the requester had given up.
+  Packing the writes, one announcement clock per node and a 4-message send queue per connection
+  bring it to within 0.0-0.3 s of Kamil at every load, with fewer bytes than his. Warm-up changes
+  it by at most 0.15 s.
+- With both sides warm, gossip is faster at the median (1.7 against 2.7 s with four proofs per
+  committee), Waggle has the tighter tail with one or two proofs per committee, and it sends a
+  third of the bytes. Kamil has
+  Waggle ahead at every load; whether his gossip is as warm as ours is the open question.
+
 ## Setup
 
 | | Kamil (Shadow) | here (dc simulator) |
@@ -24,6 +39,7 @@ application-driven Waggle topic. The runner is `DcProofPropagationRunnerTest`.
 | latency | country-to-country, no jitter | the simulator's 6-continent matrix |
 | proofs | 16 committees x 1/2/4 producers, 200,000 B each, released at once | the same; producers distinct hosts, 85% supernodes (54/64 in the report) |
 | transport | rust-libp2p QUIC | jvm-libp2p QUIC (quiche) |
+| warm-up | rounds before the measured one | none ("cold"), or one round of the same load 12 s earlier ("warm") |
 | ready | a complete proof of every committee | the same |
 | bytes | written to QUIC streams | `app`: gossip bytes, or Waggle metadata and pieces; `udp`: raw datagrams |
 
@@ -32,79 +48,119 @@ so the full matrix is at 1,000 hosts with every class scaled by the same share.
 
 ## Results
 
-Seconds from the release until a host is ready; MB sent per host and its multiple of one copy of
-every proof. Kamil's figures are the same seed (42 / 43) at 3,713 hosts. All runs delivered every
-proof to every host.
+Seconds from the release until a host is ready; app MB sent per host and its multiple of one copy
+of every proof. Kamil's figures are the same seed at 3,713 hosts. All runs delivered every proof to
+every host. Every row, with seed 43 and per-host UDP bytes: `docs/waggle-proof-propagation/summary.csv`.
+The two seeds agree within 0.1 s; the 3,713-host runs land within 0.3 s of the 1,000-host ones.
 
-### Whole proof on gossip, mesh 4/8/12
+### Four proofs per committee, seed 42
 
-| proofs / committee | seed | p50 | p95 | p99 | last | app MB (x) | Kamil p50 | p95 | p99 | last | MB (x) |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | 42 | 2.35 | 3.07 | 3.47 | 3.77 | 17.5 (5.5) | 2.31 | 3.16 | 3.46 | 4.53 | 22.9 (7.2) |
-| 1 | 43 | 2.37 | 3.17 | 3.50 | 3.64 | 18.3 (5.7) | 2.30 | 3.05 | 3.44 | 4.08 | 22.6 (7.1) |
-| 2 | 42 | 2.39 | 3.52 | 3.99 | 4.40 | 31.9 (5.0) | 2.32 | 3.40 | 3.89 | 5.53 | 45.8 (7.2) |
-| 2 | 43 | 2.45 | 3.65 | 4.03 | 4.78 | 33.1 (5.2) | 2.40 | 3.59 | 4.21 | 6.06 | 45.8 (7.2) |
-| 4 | 42 | 2.31 | 3.57 | 4.18 | 5.38 | 56.3 (4.4) | 2.31 | 3.73 | 4.65 | 8.13 | 92.2 (7.2) |
-| 4 | 43 | 2.48 | 3.91 | 4.72 | 5.36 | 57.2 (4.5) | 2.38 | 3.83 | 5.02 | 7.88 | 90.6 (7.1) |
-| 1 (3,713 hosts) | 42 | 2.65 | 3.34 | 3.62 | 4.22 | 17.9 (5.6) | 2.31 | 3.16 | 3.46 | 4.53 | 22.9 (7.2) |
+| | p50 | p95 | p99 | last | app MB (x) |
+|---|---|---|---|---|---|
+| Kamil, gossip | 2.31 | 3.73 | 4.65 | 8.13 | 92.2 (7.2) |
+| gossip, cold | 2.31 | 3.57 | 4.18 | 5.38 | 56.3 (4.4) |
+| gossip, warm | 1.74 | 2.99 | 3.49 | 4.41 | 53.2 (4.2) |
+| Kamil, Waggle | 2.66 | 3.10 | 3.33 | 3.75 | 23.2 (1.81) |
+| Waggle as first run, cold | 4.93 | 5.70 | 6.13 | 6.80 | 30.6 (2.40) |
+| Waggle as first run, warm | 4.94 | 5.54 | 5.74 | 6.28 | 30.6 (2.39) |
+| Waggle tuned, cold | 2.84 | 3.24 | 3.40 | 3.92 | 16.1 (1.26) |
+| Waggle tuned, warm | 2.69 | 3.19 | 3.32 | 3.60 | 16.2 (1.27) |
 
-### Pieces on Waggle
+### By load, seed 42: p50 / p95
 
-| proofs / committee | seed | p50 | p95 | p99 | last | app MB (x) | Kamil p50 | p95 | p99 | last | MB (x) |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | 42 | 1.87 | 2.05 | 2.12 | 2.23 | 5.9 (1.83) | 1.46 | 1.84 | 2.13 | 2.33 | 5.5 (1.72) |
-| 1 | 43 | 1.88 | 2.05 | 2.15 | 2.26 | 5.8 (1.82) | 1.44 | 1.85 | 2.10 | 2.56 | 5.5 (1.72) |
-| 2 | 42 | 2.93 | 3.22 | 3.39 | 3.56 | 12.8 (1.99) | 1.80 | 2.09 | 2.40 | 2.67 | 10.8 (1.68) |
-| 2 | 43 | 2.94 | 3.27 | 3.40 | 3.56 | 12.7 (1.99) | 1.79 | 2.10 | 2.38 | 2.75 | 10.7 (1.67) |
-| 4 | 42 | 4.93 | 5.70 | 6.13 | 6.80 | 30.6 (2.40) | 2.66 | 3.10 | 3.33 | 3.75 | 23.2 (1.81) |
-| 4 | 43 | 4.96 | 5.72 | 6.19 | 6.80 | 30.7 (2.40) | 2.66 | 3.10 | 3.32 | 3.66 | 23.1 (1.81) |
-| 1 (3,713 hosts) | 42 | 1.95 | 2.15 | 2.23 | 2.32 | 5.8 (1.82) | 1.46 | 1.84 | 2.13 | 2.33 | 5.5 (1.72) |
+| proofs / committee | Kamil gossip | gossip cold | gossip warm | Kamil Waggle | Waggle first run | Waggle tuned cold | Waggle tuned warm |
+|---|---|---|---|---|---|---|---|
+| 1 | 2.31 / 3.16 | 2.35 / 3.07 | 1.52 / 2.24 | 1.46 / 1.84 | 1.87 / 2.05 | 1.66 / 2.07 | 1.66 / 2.00 |
+| 2 | 2.32 / 3.40 | 2.39 / 3.52 | 1.64 / 2.65 | 1.80 / 2.09 | 2.93 / 3.22 | 2.10 / 2.41 | 2.10 / 2.45 |
+| 4 | 2.31 / 3.73 | 2.31 / 3.57 | 1.74 / 2.99 | 2.66 / 3.10 | 4.93 / 5.70 | 2.84 / 3.24 | 2.69 / 3.19 |
 
-All rows with per-host UDP bytes: `docs/waggle-proof-propagation/summary.csv`. The two seeds agree
-within 0.1 s, and the 3,713-host runs land within 0.3 s of the 1,000-host ones.
+Bytes, as multiples of one copy: gossip 4.2-5.7 (Kamil 7.1-7.2), tuned Waggle 1.26-1.51 (Kamil
+1.68-1.81). We count Waggle metadata as its 16 bytes, not the 48-byte object id and framing around
+it, which is under 0.7 MB per host here.
 
-## What matches and what does not
+## Why Waggle fell behind, and what closed the gap
 
-**Gossip matches.** p50, p95 and p99 are within 0.1-0.2 s of Kamil's at every load. Our last host
-is earlier (5.4 against 8.0 s with four proofs per committee), and we send less: 4.4-5.7 times one
-copy against his 7.1-7.2. Not investigated; the mesh, IDONTWANT and the byte basis all differ in
-detail.
+All on 200 hosts, four proofs per committee, cold, seed 42: the same shape as at 1,000 hosts, in
+two minutes on the Mac Studio. Each row adds to the one marked above it.
 
-**Waggle matches with one proof per committee and falls behind as load grows.** With one proof
-per committee, p95 is 0.2 s behind his and the bytes are 1.82 against 1.72 times one copy. With
-two, p50 is 1.1 s behind; with four, 2.3 s, and only 17% of hosts are ready by 4 s against all of
-his. Our Waggle gets slower with load much faster than his: from one to four proofs per committee
-its p95 grows 3.7 s, his 1.25 s. Gossip and Waggle therefore swap places at four proofs here,
-where in his runs Waggle wins at every load.
+| change | p50 | p95 | UDP (x) | duplicate chunks / host | UDP packets / host |
+|---|---|---|---|---|---|
+| as first run | 4.80 | 5.52 | 3.60 | 4,317 | 214,000 |
+| one announcement clock per node | 4.57 | 5.19 | 3.38 | 4,070 | 191,000 |
+| one write per stream per event-loop task | 4.80 | 5.48 | 3.56 | 4,292 | 204,000 |
+| both | 4.27 | 4.73 | 3.06 | 3,854 | 99,000 |
+| both, send queue 256 messages per connection | 3.96 | 4.46 | 2.56 | 2,679 | 83,000 |
+| both, queue 64 | 3.66 | 4.23 | 2.10 | 1,479 | 70,000 |
+| both, queue 32 | 3.42 | 4.00 | 1.90 | 1,031 | 66,000 |
+| both, queue 16 | 3.12 | 3.60 | 1.72 | 730 | 59,000 |
+| both, queue 8 | 2.92 | 3.35 | 1.57 | 476 | 54,000 |
+| **both, queue 4 ("tuned")** | **2.78** | **3.14** | **1.49** | **324** | **51,000** |
+| both, queue 2 | 2.74 | 3.05 | 1.44 | 233 | 50,000 |
 
-## Why Waggle falls behind here
+**Small messages in packets of their own.** jvm-libp2p's QUIC stream hands every write to quiche
+and sends packets right away; flushing does nothing. Every announcement (one per aggregate and peer
+every 50 ms) and every request left in a packet of its own and drew an ACK: a regular host sent
+139,000 ACK-only packets and 31,000 other small ones against 28,000 of 600 bytes or more. Quinn, which
+rust-libp2p uses, packs whatever is pending into each packet. Waggle now frames its messages itself
+and writes those queued for a stream in one event-loop task as one buffer. That alone changes
+nothing while each aggregate announces on its own 50 ms clock; with one clock per node
+(`ProofBroadcastConfig.alignAnnouncements`, within the EIP's "MAY wait up to `ANNOUNCE_INTERVAL`"),
+the announcements to a peer leave together and the packets halve.
 
-Counters at 200 hosts, four proofs per committee (the same shape as at 1,000):
+**Deep send queues.** Waggle's connection queue allowed 5,000 messages. A regular host's 50 Mbit/s
+uplink fell seconds behind, so 59-63% of requests timed out after 550 ms and went to another peer,
+while the first peer still sent the chunk: as many duplicate chunks arrived as were needed. A small
+queue does three things: a host whose queue to a peer is full drops the chunks it cannot send in
+time, stops announcing to that peer so it stops drawing requests, and a requester cannot push more
+requests into a link that is already full. Duplicates fall from 3,854 to 324 per host. How deep
+the send queues are in Kamil's implementation, we do not know.
 
-- **Request retries.** 63% of chunk requests time out (550 ms) and go to another peer: 9,800
-  requests per host for 4,080 chunks needed, and 4,270 duplicate chunks received per host. With a
-  2 s timeout, duplicates fall to 1,040 and the bytes to 1.56 times one copy, below Kamil's, but
-  p50 stays at 4.6 s. The retries cost bytes, not the latency.
-- **Announcements.** 104,000 per host: every aggregate announces to its ~34 peers every 50 ms while
-  its chunks arrive, each in its own QUIC packet (213,000 UDP packets per host). The 64 aggregates
-  keep separate 50 ms clocks, so their announcements do not leave together, and quiche sends each
-  stream write right away where quinn packs nearby writes into one packet. Announcing every 250 ms
-  cuts them to 41,000 and brings p50 forward by 0.8 s, still far from 2.66 s.
-- **Regular uplinks.** A regular host sends 42 MB of UDP with four proofs per committee, 6.7 s of a
-  50 Mbit/s uplink. Requests go to whichever peer that has the chunk has the fewest outstanding
-  requests, and 82% of peers are regular hosts, so most chunks are served from the slowest uplinks.
+What did not help:
 
-Kamil's Waggle strategy is leansim's own (`src/node/subnet_proof_waggle.rs`), with the same
-parameters; the report says the piece formats were not committed yet, so its code could not be
-compared. Ours follows the Lighthouse code.
+| change | p50 | p95 | UDP (x) | duplicate chunks / host |
+|---|---|---|---|---|
+| first run, requesting from the peer with the fewest requests open over all aggregates | 4.75 | 5.46 | 3.57 | 4,232 |
+| first run, a 2 s request timeout | 4.62 | 5.70 | 2.56 | 1,036 |
+| both, serving and pushing only while fewer than 4-32 messages are queued to the peer | 3.93-4.01 | 4.35-4.61 | 2.06-2.21 | 438-943 |
+| both, announcing only while fewer than 16 are queued | 3.29 | 3.74 | 2.12 | 2,203 |
+| both, the two at 16 | 3.36 | 3.89 | 1.76 | 831 |
+
+Holding back serves alone leaves the requests coming, and each one ignored costs the requester a
+timeout; the announcements are what steer requests away from a busy host. The engine-level versions
+were removed again; the Waggle queue limit does all three things at once.
+
+## Warm-up
+
+Kamil runs warm-up rounds before the measured one. Here, `-Ddc.proof.warmup=N` runs the same load
+N times before it, 12 s apart and with producers of their own; ready times, counters and bytes
+cover the measured round only.
+
+| 200 hosts, four proofs per committee | no warm-up | one round | two rounds |
+|---|---|---|---|
+| Waggle tuned, p50 / p95 | 2.77 / 3.19 | 2.64 / 3.03 | 2.59 / 2.99 |
+| gossip, p50 / p95 | 2.00 / 3.28 | 1.40 / 2.44 | 1.31 / 2.63 |
+
+One round does most of it. Gossip gains 0.6-0.8 s at every load, as it sends 200 kB messages down
+each mesh link, which cold congestion windows hold back; Waggle sends 3 kB pieces to many peers and
+gains at most 0.15 s. Warm-up does not close the first run's gap: the untuned Waggle runs as slowly
+warm as cold.
+
+So our cold gossip is what matches Kamil's numbers. Either his gossip does not warm up the way ours
+does (what his warm-up rounds send, how many, how long before the measured one, and whether quinn
+keeps the congestion windows over the gap), or his gossip is slower for another reason, such as
+rust-libp2p's gossipsub or the country latencies. That decides which side is faster at the
+median, and is worth asking him.
 
 ## Reproduce
 
 ```
 ./gradlew :examples:dc:simulation --tests "*DcProofPropagationRunnerTest*" \
   -Ddc.proof.nodes=1000 -Ddc.proof.mode=waggle -Ddc.proof.copies=4 -Ddc.proof.seed=42 \
+  -Ddc.proof.alignAnnounce=true -Ddc.proof.queueLimit=4 -Ddc.proof.warmup=1 \
   -Ddc.heap=240g -Ddc.directMemory=260g
 ```
 
-`-Ddc.proof.mode=gossip` for the gossip side; the other switches are in the runner's KDoc. A
-1,000-host run takes 2-13 minutes on the Mac Studio and peaks near 320 GB.
+`-Ddc.proof.mode=gossip` for the gossip side; leave out `alignAnnounce` and `queueLimit` for the
+first run's Waggle and `warmup` for a cold network. The other switches are in the runner's KDoc.
+A 1,000-host run takes 1-13 minutes on the Mac Studio, the first run's Waggle up to 26, and peaks
+near 320 GB.
