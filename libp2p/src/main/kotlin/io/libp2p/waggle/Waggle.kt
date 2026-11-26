@@ -13,11 +13,14 @@ import io.libp2p.etc.types.toProtobuf
 import io.libp2p.etc.types.toWBytes
 import io.libp2p.etc.util.netty.mux.RemoteWriteClosed
 import io.libp2p.etc.util.netty.protobuf.LimitedProtobufVarint32FrameDecoder
+import com.google.protobuf.CodedOutputStream
+import com.google.protobuf.MessageLite
+import io.netty.buffer.ByteBuf
+import io.netty.buffer.ByteBufAllocator
+import io.netty.buffer.CompositeByteBuf
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelInboundHandlerAdapter
 import io.netty.handler.codec.protobuf.ProtobufDecoder
-import io.netty.handler.codec.protobuf.ProtobufEncoder
-import io.netty.handler.codec.protobuf.ProtobufVarint32LengthFieldPrepender
 import org.slf4j.LoggerFactory
 import waggle.pb.Waggle.ObjectPieces
 import waggle.pb.Waggle.TopicSubscription
@@ -301,11 +304,14 @@ class Waggle @JvmOverloads constructor(
         return CompletableFuture.completedFuture(Unit)
     }
 
-    private fun initStreamCodec(stream: Stream, inboundPrototype: com.google.protobuf.MessageLite) {
+    /**
+     * Inbound messages are decoded by the pipeline. Outbound ones are framed by Waggle itself
+     * (see [frame]), so that the messages queued for a stream in one event-thread task can be
+     * written at once: a QUIC stream sends every write out right away, in packets of its own.
+     */
+    private fun initStreamCodec(stream: Stream, inboundPrototype: MessageLite) {
         stream.pushHandler(LimitedProtobufVarint32FrameDecoder(config.maxProtobufSize))
-        stream.pushHandler(ProtobufVarint32LengthFieldPrepender())
         stream.pushHandler(ProtobufDecoder(inboundPrototype))
-        stream.pushHandler(ProtobufEncoder())
     }
 
     // ---------------------------------------------------------------- connections
@@ -383,7 +389,7 @@ class Waggle @JvmOverloads constructor(
         // Fired once negotiation is over and its handlers are gone from the pipeline:
         // writing from initChannel would go through the multistream framing too
         override fun channelActive(ctx: ChannelHandlerContext) {
-            ctx.writeAndFlush(TopicSubscription.newBuilder().setTopicID(topic.toProtobuf()).build())
+            ctx.writeAndFlush(frame(ctx.alloc(), TopicSubscription.newBuilder().setTopicID(topic.toProtobuf()).build()))
             onEventThread { onReceiveStreamOpen(peer, topic, stream) }
             super.channelActive(ctx)
         }
@@ -420,7 +426,25 @@ class Waggle @JvmOverloads constructor(
     // ---------------------------------------------------------------- send streams
 
     /** A stream on which a peer subscribed to a topic; the local node sends on it. */
-    private inner class SendStream(val stream: Stream, val ctx: ChannelHandlerContext)
+    private inner class SendStream(val stream: Stream, val ctx: ChannelHandlerContext, val peer: PeerConnection) {
+        /** Framed messages queued in the current event-thread task, written out at its end. */
+        var pending: CompositeByteBuf? = null
+        var pendingCount = 0
+
+        fun queue(message: ByteBuf) {
+            val buf = pending ?: ctx.alloc().compositeBuffer(Int.MAX_VALUE).also { pending = it }
+            buf.addComponent(true, message)
+            pendingCount++
+        }
+
+        fun flush() {
+            val buf = pending ?: return
+            val count = pendingCount
+            pending = null
+            pendingCount = 0
+            ctx.writeAndFlush(buf).addListener { peer.queued.addAndGet(-count) }
+        }
+    }
 
     private inner class SendStreamHandler(private val stream: Stream) : ChannelInboundHandlerAdapter() {
         private var ctx: ChannelHandlerContext? = null
@@ -480,7 +504,7 @@ class Waggle @JvmOverloads constructor(
         peer!!
         // A peer that resubscribes before its old stream closed replaces it
         val first = !peerSubscribed(peer.peerId, topic)
-        val replaced = peer.sendStreams.put(topic, SendStream(stream, ctx))
+        val replaced = peer.sendStreams.put(topic, SendStream(stream, ctx, peer))
         if (replaced != null) {
             replaced.stream.close()
         } else {
@@ -510,8 +534,8 @@ class Waggle @JvmOverloads constructor(
         piecesBytesSent.addAndGet(message.pieces.size().toLong())
         // Flushed once the event-thread task is done, so that the messages queued for a stream in one
         // go leave together: a flush per message would send each small one in a packet of its own
-        sendStream.ctx.write(message).addListener { peer.queued.decrementAndGet() }
-        unflushed += sendStream.ctx
+        sendStream.queue(frame(sendStream.ctx.alloc(), message))
+        unflushed += sendStream
         return SendResult.SENT
     }
 
@@ -632,13 +656,25 @@ class Waggle @JvmOverloads constructor(
     }
 
     /** Streams written to in the current event-thread task, flushed at its end. */
-    private val unflushed = LinkedHashSet<ChannelHandlerContext>()
+    private val unflushed = LinkedHashSet<SendStream>()
 
     private fun flushWrites() {
         if (unflushed.isEmpty()) return
-        val contexts = unflushed.toList()
+        val streams = unflushed.toList()
         unflushed.clear()
-        contexts.forEach { it.flush() }
+        streams.forEach { it.flush() }
+    }
+
+    /** [message] with its varint length prefix, as the peer's frame decoder reads it. */
+    private fun frame(alloc: ByteBufAllocator, message: MessageLite): ByteBuf {
+        val size = message.serializedSize
+        val bytes = ByteArray(CodedOutputStream.computeUInt32SizeNoTag(size) + size)
+        CodedOutputStream.newInstance(bytes).also {
+            it.writeUInt32NoTag(size)
+            message.writeTo(it)
+            it.checkNoSpaceLeft()
+        }
+        return alloc.buffer(bytes.size).writeBytes(bytes)
     }
 
     private fun <T> runTask(task: () -> T): CompletableFuture<T> {
