@@ -3,6 +3,7 @@ package playground
 import io.libp2p.etc.types.millis
 import io.libp2p.example.dc.Bandwidths
 import io.libp2p.example.dc.Bandwidths.mbitPerSecond
+import io.libp2p.example.dc.DcDatagramSizes
 import io.libp2p.example.dc.DcLink
 import io.libp2p.example.dc.DcNetworkBuilder
 import io.libp2p.example.dc.DcRunConfig
@@ -166,11 +167,13 @@ class DcProofPropagationRunnerTest {
                 "$committees committees x $copies proofs of $proofBytes B released at $release into the slot; " +
                 if (mode == "gossip") "gossip D=$d/$dLow/$dHigh heartbeat=${heartbeat}ms" else waggle!!.describe()
         )
+        val sentSizes = DcDatagramSizes(network.nodeCount, from = releaseAt, until = runConfig.completeAt)
         val report = DcScenario.run(
             network = network,
             graph = graph,
             config = runConfig.copy(companionProgram = waggle?.let { it::programOf }),
-            messageSchedules = schedules
+            messageSchedules = schedules,
+            extraDatagramRecorder = sentSizes
         )
 
         // When each host held each proof, in seconds from the release
@@ -225,6 +228,20 @@ class DcProofPropagationRunnerTest {
             println("udp packets sent/host=%.0f".format(report.traffic.overall.avgPacketsSentPerNode))
         } else {
             println("gossip: publish bytes sent/host=%.2f MB, all gossip bytes sent/host=%.2f MB, udp packets sent/host=%.0f".format(report.gossipPublishBytesSent / 1e6 / network.nodeCount, report.gossipBytesSent / 1e6 / network.nodeCount, report.traffic.overall.avgPacketsSentPerNode))
+        }
+        // Sent datagrams by size from the release on: ACK-only packets are the smallest, a
+        // metadata-only Waggle message fits under 200 B, chunks fill packets
+        val buckets = listOf(0 until 80, 80 until 200, 200 until 600, 600 until 1200, 1200 until 4096)
+        listOf("supernodes", "regular").forEach { group ->
+            val ids = network.nodes.filter { it.groupName == group }.map { it.simNodeId }
+            val bySize = ids.map { sentSizes.sentSizes(it) }
+            println(
+                "datagrams/host $group: " + buckets.joinToString("  ") { b ->
+                    val count = bySize.sumOf { m -> m.filterKeys { it in b }.values.sum() }.toDouble() / ids.size
+                    val bytes = bySize.sumOf { m -> m.filter { it.key in b }.entries.sumOf { (k, v) -> k.toLong() * v } }.toDouble() / ids.size
+                    "[${b.first}-${b.last}] %.0f pkts %.2f MB".format(count, bytes / 1e6)
+                }
+            )
         }
         prop("out")?.let { path ->
             File(path).also { it.parentFile?.mkdirs() }.printWriter().use { w ->
