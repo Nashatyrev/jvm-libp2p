@@ -83,7 +83,8 @@ class DcProofAggregate(
  *
  * Signatures are not checked: [headerVerification] stands for their cost. Every aggregate is
  * valid. What a node received and sent is kept in thread-safe arrays, as nodes run on several
- * simulator threads.
+ * simulator threads: what it did from [measureFrom] until [completeAt], so that warm-up rounds
+ * before [measureFrom] are left out.
  */
 class DcProofBroadcast(
     private val nodeCount: Int,
@@ -92,7 +93,8 @@ class DcProofBroadcast(
     private val config: ProofBroadcastConfig = ProofBroadcastConfig(),
     private val headerVerification: Duration = ZERO,
     private val seed: Long = 1,
-    private val queueLimit: Int = WaggleConfig().maxConnectionQueueLimit
+    private val queueLimit: Int = WaggleConfig().maxConnectionQueueLimit,
+    private val measureFrom: Duration = ZERO
 ) {
     /** When each node first held each aggregate, in nanoseconds of simulated time; -1 if never. */
     private val completedAt = AtomicLongArray(nodeCount * aggregates.size).also { a -> (0 until a.length()).forEach { a.set(it, -1) } }
@@ -110,6 +112,22 @@ class DcProofBroadcast(
     val validChunks = AtomicLongArray(nodeCount)
     val duplicateChunks = AtomicLongArray(nodeCount)
     val penalties = AtomicLongArray(nodeCount)
+
+    /** Each recorded counter and how it is read off the engine's stats. */
+    private val counters: List<Pair<AtomicLongArray, (ProofBroadcast.Stats) -> Long>> = listOf(
+        bytesSent to { it.bytesSent },
+        headersSent to { it.headersSent },
+        headersReceived to { it.headersReceived },
+        chunksPushed to { it.chunksPushed },
+        chunksServed to { it.chunksServed },
+        requestsSent to { it.requestsSent },
+        requestsRetried to { it.requestsRetried },
+        announcementsSent to { it.announcementsSent },
+        sendErrors to { it.sendErrors },
+        validChunks to { it.chunksReceived["valid"] ?: 0 },
+        duplicateChunks to { it.chunksReceived["duplicate"] ?: 0 },
+        penalties to { it.penalties.values.sum() }
+    )
 
     private val byRoot = aggregates.associateBy { it.header.message.root }
     private val byProducer = aggregates.groupBy { it.producer }
@@ -150,20 +168,13 @@ class DcProofBroadcast(
                         ?: System.err.println("proof broadcast node $simNodeId: not subscribed at publish time")
                 }
             }
+            var baseline = LongArray(counters.size)
+            if (measureFrom > ZERO) {
+                after(measureFrom) { engine?.stats?.let { s -> baseline = LongArray(counters.size) { counters[it].second(s) } } }
+            }
             after(completeAt) {
                 engine?.stats?.let { s ->
-                    bytesSent.set(simNodeId, s.bytesSent)
-                    headersSent.set(simNodeId, s.headersSent)
-                    headersReceived.set(simNodeId, s.headersReceived)
-                    chunksPushed.set(simNodeId, s.chunksPushed)
-                    chunksServed.set(simNodeId, s.chunksServed)
-                    requestsSent.set(simNodeId, s.requestsSent)
-                    requestsRetried.set(simNodeId, s.requestsRetried)
-                    announcementsSent.set(simNodeId, s.announcementsSent)
-                    sendErrors.set(simNodeId, s.sendErrors)
-                    validChunks.set(simNodeId, s.chunksReceived["valid"] ?: 0)
-                    duplicateChunks.set(simNodeId, s.chunksReceived["duplicate"] ?: 0)
-                    penalties.set(simNodeId, s.penalties.values.sum())
+                    counters.forEachIndexed { k, (array, read) -> array.set(simNodeId, read(s) - baseline[k]) }
                 }
                 completeFuture.complete(Unit)
             }

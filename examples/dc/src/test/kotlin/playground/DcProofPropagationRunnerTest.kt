@@ -17,6 +17,7 @@ import io.libp2p.example.dc.peerGraph
 import io.libp2p.example.dc.proofbroadcast.DcProofAggregate
 import io.libp2p.example.dc.proofbroadcast.DcProofBroadcast
 import io.libp2p.pubsub.gossip.GossipParams
+import io.libp2p.quicsim.runner.DatagramTrafficAggregate
 import io.libp2p.waggle.proofbroadcast.ProofBroadcastConfig
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
@@ -52,7 +53,8 @@ import kotlin.time.Duration.Companion.seconds
  * `peers` (34), `committees` (16), `copies` (4), `proofBytes` (200000), `releaseMs` (1000, into
  * the slot), `d`/`dLow`/`dHigh` (8/4/12, the report's mesh-8 setting), `heartbeatMs` (700),
  * `headerCheckMs` (0), `pushPeers` (2), `announceMs` (50), `requestTimeoutMs` (500, plus 16 us per chunk
- * byte), `alignAnnounce` (false), `queueLimit` (5000 messages per connection), `seed` (42), `out` (CSV of per-host ready times).
+ * byte), `alignAnnounce` (false), `queueLimit` (5000 messages per connection), `warmup` (0 rounds of
+ * the same load before the measured one), `roundMs` (12000, between rounds), `seed` (42), `out` (CSV of per-host ready times).
  */
 @Tag("simulation")
 class DcProofPropagationRunnerTest {
@@ -76,6 +78,10 @@ class DcProofPropagationRunnerTest {
         val heartbeat = prop("heartbeatMs")?.toLong() ?: 700
         val headerCheck = (prop("headerCheckMs")?.toLong() ?: 0).milliseconds
         val seed = prop("seed")?.toLong() ?: 42
+        // Rounds of the same load before the measured one, a slot apart, so that QUIC congestion
+        // windows and gossip meshes are warm; each has producers of its own
+        val warmup = prop("warmup")?.toInt() ?: 0
+        val roundInterval = (prop("roundMs")?.toLong() ?: 12_000).milliseconds
 
         val gossipParams = GossipParams.builder().D(d).DLow(dLow).DHigh(dHigh).heartbeatInterval(heartbeat.millis)
             // a whole proof must fit one message
@@ -106,6 +112,14 @@ class DcProofPropagationRunnerTest {
         val proofCount = committees * copies
         val fromSupers = minOf(supers.size, Math.round(proofCount * 0.85).toInt())
         val producers = (supers.take(fromSupers) + regular.take(proofCount - fromSupers)).shuffled(random)
+        val producersOf: (Int) -> List<Int> = { round ->
+            if (round == warmup) {
+                producers
+            } else {
+                val r = Random(seed * 31 + round)
+                (supers.shuffled(r).take(fromSupers) + regular.shuffled(r).take(proofCount - fromSupers)).shuffled(r)
+            }
+        }
 
         val aggregateConfig = DcSlotMessageConfig(
             type = DcSlotMessageType.AGGREGATES,
@@ -123,21 +137,26 @@ class DcProofPropagationRunnerTest {
             topics = DcSlotMessageTopics.Global
         )
         val runConfig = DcRunConfig(
-            slotCount = 1,
-            warmupSlots = 0,
+            slotCount = warmup + 1,
+            warmupSlots = warmup,
+            slotInterval = roundInterval,
             messages = if (mode == "gossip") listOf(marker, aggregateConfig) else listOf(marker),
             settle = (System.getProperty("dc.settleSeconds")?.toInt() ?: 15).seconds
         )
-        val releaseAt = runConfig.slotTimes[0] + release
-        // aggregate i: committee i % committees, copy i / committees
+        val measuredFrom = runConfig.slotTimes[warmup]
+        val releaseAt = measuredFrom + release
+        // aggregate round * proofCount + i: committee i % committees, copy i / committees
         val markerSchedule = DcSlotMessageSchedule(
             runConfig.slotTimes,
             marker,
             listOf(DcSlotMessage(id = 0, slotIndex = 0, indexInSlot = 0, publisherNodeId = producers[0], type = DcSlotMessageType.BLOCK))
         )
         val schedules = listOf(markerSchedule) + if (mode == "gossip") {
-            val messages = (0 until proofCount).map { i ->
-                DcSlotMessage(id = i, slotIndex = 0, indexInSlot = i, publisherNodeId = producers[i], type = DcSlotMessageType.AGGREGATES)
+            val messages = (0..warmup).flatMap { round ->
+                val publishers = producersOf(round)
+                (0 until proofCount).map { i ->
+                    DcSlotMessage(id = round * proofCount + i, slotIndex = round, indexInSlot = i, publisherNodeId = publishers[i], type = DcSlotMessageType.AGGREGATES)
+                }
             }
             listOf(DcSlotMessageSchedule(runConfig.slotTimes, aggregateConfig, messages))
         } else {
@@ -145,8 +164,14 @@ class DcProofPropagationRunnerTest {
         }
         val waggle = if (mode != "waggle") null else DcProofBroadcast(
             nodeCount = network.nodeCount,
-            aggregates = (0 until proofCount).map { i ->
-                DcProofAggregate.create(i, i % committees, i / committees, copies, producers[i], releaseAt, 0, proofBytes, seed)
+            aggregates = (0..warmup).flatMap { round ->
+                val publishers = producersOf(round)
+                (0 until proofCount).map { i ->
+                    DcProofAggregate.create(
+                        round * proofCount + i, i % committees, i / committees, copies, publishers[i],
+                        runConfig.slotTimes[round] + release, round.toLong(), proofBytes, seed
+                    )
+                }
             },
             completeAt = runConfig.completeAt,
             // encoded pieces are not cached: 64 proofs x 3 copies x 3713 nodes would be ~140 GB
@@ -159,34 +184,43 @@ class DcProofPropagationRunnerTest {
             ),
             headerVerification = headerCheck,
             seed = seed,
-            queueLimit = prop("queueLimit")?.toInt() ?: 5000
+            queueLimit = prop("queueLimit")?.toInt() ?: 5000,
+            measureFrom = measuredFrom
         )
 
         println(
             "Proof propagation [$mode]: ${network.nodeCount} hosts ($superCount supernodes), ~$peers peers, " +
                 "$committees committees x $copies proofs of $proofBytes B released at $release into the slot; " +
-                if (mode == "gossip") "gossip D=$d/$dLow/$dHigh heartbeat=${heartbeat}ms" else waggle!!.describe()
+                (if (mode == "gossip") "gossip D=$d/$dLow/$dHigh heartbeat=${heartbeat}ms" else waggle!!.describe()) +
+                (if (warmup > 0) "; measured after $warmup warm-up rounds ${roundInterval.inWholeMilliseconds} ms apart" else "")
         )
         val sentSizes = DcDatagramSizes(network.nodeCount, from = releaseAt, until = runConfig.completeAt)
+        var trace: DatagramTrafficAggregate? = null
         val report = DcScenario.run(
             network = network,
             graph = graph,
             config = runConfig.copy(companionProgram = waggle?.let { it::programOf }),
             messageSchedules = schedules,
-            extraDatagramRecorder = sentSizes
+            extraDatagramRecorder = sentSizes,
+            onComplete = { _, datagrams -> trace = datagrams }
         )
+        // What was sent from the measured round on, warm-up rounds left out
+        fun measured(ids: Set<Int>? = null) = trace!!.totals(nodeIds = ids, from = measuredFrom, until = runConfig.completeAt)
 
         // When each host held each proof, in seconds from the release
         val arrival: (Int, Int) -> Double? = if (waggle != null) {
-            { node, i -> waggle.completedAt(node, i)?.let { (it - releaseAt).inWholeMicroseconds / 1e6 } }
+            { node, i -> waggle.completedAt(node, warmup * proofCount + i)?.let { (it - releaseAt).inWholeMicroseconds / 1e6 } }
         } else {
-            val (published, deliveries) = report.rawMessages.getValue(DcSlotMessageType.AGGREGATES)
+            val (allPublished, deliveries) = report.rawMessages.getValue(DcSlotMessageType.AGGREGATES)
+            val published = allPublished.filter { it.message.slotIndex == warmup }
             val publishedAt = published.associate { it.message.id to it.publishedAt }
+            val first = warmup * proofCount
             val table = HashMap<Long, Double>()
-            published.forEach { table[it.message.publisherNodeId.toLong() * proofCount + it.message.id] = (it.publishedAt - releaseAt).inWholeMicroseconds / 1e6 }
+            published.forEach { table[it.message.publisherNodeId.toLong() * proofCount + it.message.id - first] = (it.publishedAt - releaseAt).inWholeMicroseconds / 1e6 }
             deliveries.forEach { dl ->
-                val at = publishedAt.getValue(dl.messageId) + dl.latency - releaseAt
-                table.merge(dl.receiverNodeId.toLong() * proofCount + dl.messageId, at.inWholeMicroseconds / 1e6, ::minOf)
+                val sentAt = publishedAt[dl.messageId] ?: return@forEach
+                val at = sentAt + dl.latency - releaseAt
+                table.merge(dl.receiverNodeId.toLong() * proofCount + dl.messageId - first, at.inWholeMicroseconds / 1e6, ::minOf)
             }
             ({ node, i -> table[node.toLong() * proofCount + i] })
         }
@@ -198,7 +232,7 @@ class DcProofPropagationRunnerTest {
         val deliveries = network.nodes.sumOf { node -> (0 until proofCount).count { i -> producers[i] != node.simNodeId && arrival(node.simNodeId, i) != null } }
         val possible = network.nodeCount * proofCount - proofCount
         val oneCopyMb = proofCount * proofBytes.toDouble() * (network.nodeCount - 1) / network.nodeCount / 1e6
-        val sentMb = report.traffic.overall.avgBytesSentPerNode / 1e6
+        val sentMb = measured().bytesSent.toDouble() / network.nodeCount / 1e6
 
         fun summary(label: String, ready: List<Double?>, sent: Double): String {
             val sorted = ready.filterNotNull().sorted()
@@ -212,7 +246,7 @@ class DcProofPropagationRunnerTest {
         println(summary("all", readyByNode, sentMb))
         listOf("supernodes", "regular").forEach { group ->
             val ids = network.nodes.filter { it.groupName == group }.map { it.simNodeId }
-            val groupSent = (report.traffic.perGroup[group]?.avgBytesSentPerNode ?: Double.NaN) / 1e6
+            val groupSent = measured(ids.toSet()).bytesSent.toDouble() / ids.size / 1e6
             println(summary(group, ids.map { readyByNode[it] }, groupSent))
         }
         if (waggle != null) {
@@ -225,9 +259,9 @@ class DcProofPropagationRunnerTest {
                     (0 until waggle.penalties.length()).sumOf { waggle.penalties.get(it) }
                 )
             )
-            println("udp packets sent/host=%.0f".format(report.traffic.overall.avgPacketsSentPerNode))
+            println("udp packets sent/host=%.0f".format(measured().packetsSent.toDouble() / network.nodeCount))
         } else {
-            println("gossip: publish bytes sent/host=%.2f MB, all gossip bytes sent/host=%.2f MB, udp packets sent/host=%.0f".format(report.gossipPublishBytesSent / 1e6 / network.nodeCount, report.gossipBytesSent / 1e6 / network.nodeCount, report.traffic.overall.avgPacketsSentPerNode))
+            println("gossip (all rounds): publish bytes sent/host=%.2f MB, all gossip bytes sent/host=%.2f MB; measured round: udp packets sent/host=%.0f".format(report.gossipPublishBytesSent / 1e6 / network.nodeCount, report.gossipBytesSent / 1e6 / network.nodeCount, measured().packetsSent.toDouble() / network.nodeCount))
         }
         // Sent datagrams by size from the release on: ACK-only packets are the smallest, a
         // metadata-only Waggle message fits under 200 B, chunks fill packets
