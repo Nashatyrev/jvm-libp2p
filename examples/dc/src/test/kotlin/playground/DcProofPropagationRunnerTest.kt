@@ -53,7 +53,7 @@ import kotlin.time.Duration.Companion.seconds
  * the slot), `d`/`dLow`/`dHigh` (8/4/12, the report's mesh-8 setting), `heartbeatMs` (700),
  * `headerCheckMs` (0), `pushPeers` (2), `announceMs` (50), `requestTimeoutMs` (500, plus 16 us per chunk
  * byte), `alignAnnounce` (false), `leastBusy` (false), `queueLimit` (5000 messages per connection), `chunkQueue` (none: chunks are sent while fewer
- * messages wait for the peer), `seed` (42), `out` (CSV of per-host ready times).
+ * messages wait for the peer), `announceQueue` (none: the same for announcements), `seed` (42), `out` (CSV of per-host ready times).
  */
 @Tag("simulation")
 class DcProofPropagationRunnerTest {
@@ -158,7 +158,8 @@ class DcProofPropagationRunnerTest {
                 cacheEncodedPieces = false,
                 alignAnnouncements = prop("alignAnnounce")?.toBoolean() ?: false,
                 requestLeastBusyPeer = prop("leastBusy")?.toBoolean() ?: false,
-                maxQueuedForChunks = prop("chunkQueue")?.toInt()
+                maxQueuedForChunks = prop("chunkQueue")?.toInt(),
+                maxQueuedForAnnouncements = prop("announceQueue")?.toInt()
             ),
             headerVerification = headerCheck,
             seed = seed,
@@ -221,10 +222,10 @@ class DcProofPropagationRunnerTest {
         if (waggle != null) {
             fun avg(a: java.util.concurrent.atomic.AtomicLongArray) = (0 until a.length()).sumOf { a.get(it) }.toDouble() / a.length()
             println(
-                "waggle: app bytes sent/host=%.2f MB, headers sent/host=%.1f received/host=%.1f, pushed/host=%.0f served/host=%.0f requests/host=%.0f (retried %.0f) announcements/host=%.0f send errors/host=%.1f, held back/host=%.0f, chunks valid/host=%.0f duplicate/host=%.1f, penalties=%d".format(
+                "waggle: app bytes sent/host=%.2f MB, headers sent/host=%.1f received/host=%.1f, pushed/host=%.0f served/host=%.0f requests/host=%.0f (retried %.0f) announcements/host=%.0f send errors/host=%.1f, held back/host=%.0f chunks %.0f announcements, chunks valid/host=%.0f duplicate/host=%.1f, penalties=%d".format(
                     avg(waggle.bytesSent) / 1e6, avg(waggle.headersSent), avg(waggle.headersReceived), avg(waggle.chunksPushed),
                     avg(waggle.chunksServed), avg(waggle.requestsSent), avg(waggle.requestsRetried), avg(waggle.announcementsSent),
-                    avg(waggle.sendErrors), avg(waggle.chunksHeldBack), avg(waggle.validChunks), avg(waggle.duplicateChunks),
+                    avg(waggle.sendErrors), avg(waggle.chunksHeldBack), avg(waggle.announcementsHeldBack), avg(waggle.validChunks), avg(waggle.duplicateChunks),
                     (0 until waggle.penalties.length()).sumOf { waggle.penalties.get(it) }
                 )
             )

@@ -33,6 +33,9 @@ import java.util.concurrent.CompletableFuture
  * @param maxQueuedForChunks when set, a chunk is served or pushed to a peer only while fewer
  *   messages than this wait in the send queue to that peer: a request that cannot be served
  *   right away is ignored, as the requester will ask another peer once it times out
+ * @param maxQueuedForAnnouncements when set, chunks are announced to a peer only while fewer
+ *   messages than this wait in the send queue to that peer; held back announcements are tried
+ *   again at the next [announceInterval]. A node whose uplink is busy thus stops drawing requests
  */
 data class ProofBroadcastConfig(
     val pushPeers: Int = 2,
@@ -50,7 +53,8 @@ data class ProofBroadcastConfig(
     val cacheEncodedPieces: Boolean = true,
     val alignAnnouncements: Boolean = false,
     val requestLeastBusyPeer: Boolean = false,
-    val maxQueuedForChunks: Int? = null
+    val maxQueuedForChunks: Int? = null,
+    val maxQueuedForAnnouncements: Int? = null
 )
 
 /** The outcome of the checks of a header. */

@@ -54,6 +54,9 @@ class ProofBroadcast(
 
         /** Requested chunks not served, and pushes not made, as the send queue to the peer was long. */
         var chunksHeldBack = 0L
+
+        /** Announcements put off, as the send queue to the peer was long. */
+        var announcementsHeldBack = 0L
         var aggregatesCompleted = 0L
         var aggregatesIncomplete = 0L
         val penalties = mutableMapOf<String, Long>()
@@ -594,6 +597,7 @@ class ProofBroadcast(
             if (aggregate.announcementPending && aggregate.announcementDue(now)) {
                 aggregate.announcementPending = false
                 aggregate.lastAnnounced = now
+                // May set announcementPending again, for the peers it was held back from
                 aggregate.announce()
                 flushed = true
             }
@@ -622,6 +626,8 @@ class ProofBroadcast(
     }
 
     private fun roomForChunk(peerId: PeerId) = config.maxQueuedForChunks.let { it == null || channel.queued(peerId) < it }
+
+    private fun roomForAnnouncement(peerId: PeerId) = config.maxQueuedForAnnouncements.let { it == null || channel.queued(peerId) < it }
 
     private fun penalize(peerId: PeerId, id: AggregateId?, reason: String) {
         if (id != null) {
@@ -904,6 +910,12 @@ class ProofBroadcast(
             if (invalid || have == 0L) return
             val aggregatePeer = peers[peerId]
             if (aggregatePeer != null && (aggregatePeer.banned || aggregatePeer.announced == have)) return
+            if (!roomForAnnouncement(peerId)) {
+                stats.announcementsHeldBack++
+                // Tried again at the next announcement
+                announcementPending = true
+                return
+            }
             if (send(peerId, have, null, null)) stats.announcementsSent++
         }
 
