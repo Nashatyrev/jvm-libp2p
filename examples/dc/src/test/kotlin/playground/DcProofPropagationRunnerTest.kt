@@ -54,7 +54,8 @@ import kotlin.time.Duration.Companion.seconds
  * the slot), `d`/`dLow`/`dHigh` (8/4/12, the report's mesh-8 setting), `heartbeatMs` (700),
  * `headerCheckMs` (0), `pushPeers` (2), `announceMs` (50), `requestTimeoutMs` (500, plus 16 us per chunk
  * byte), `alignAnnounce` (false), `queueLimit` (5000 messages per connection), `warmup` (0 rounds of
- * the same load before the measured one), `roundMs` (12000, between rounds), `seed` (42), `out` (CSV of per-host ready times).
+ * the same load before the measured one), `roundMs` (12000, between rounds),
+ * `superProducers` (0.85, the share of producers that are supernodes), `seed` (42), `out` (CSV of per-host ready times).
  */
 @Tag("simulation")
 class DcProofPropagationRunnerTest {
@@ -105,12 +106,12 @@ class DcProofPropagationRunnerTest {
             .build()
         val graph = network.peerGraph(minPeersPerSubnet = 1, randomSeed = seed)
 
-        // Producers: distinct hosts, 85% supernodes
+        // Producers: distinct hosts, superProducers of them supernodes (85%, as in the report)
         val random = Random(seed)
         val supers = network.nodes.filter { it.groupName == "supernodes" }.map { it.simNodeId }.shuffled(random)
         val regular = network.nodes.filter { it.groupName == "regular" }.map { it.simNodeId }.shuffled(random)
         val proofCount = committees * copies
-        val fromSupers = minOf(supers.size, Math.round(proofCount * 0.85).toInt())
+        val fromSupers = minOf(supers.size, Math.round(proofCount * (prop("superProducers")?.toDouble() ?: 0.85)).toInt())
         val producers = (supers.take(fromSupers) + regular.take(proofCount - fromSupers)).shuffled(random)
         val producersOf: (Int) -> List<Int> = { round ->
             if (round == warmup) {
