@@ -55,7 +55,10 @@ import kotlin.time.Duration.Companion.seconds
  * `headerCheckMs` (0), `pushPeers` (2), `announceMs` (50), `requestTimeoutMs` (500, plus 16 us per chunk
  * byte), `alignAnnounce` (false), `queueLimit` (5000 messages per connection), `warmup` (0 rounds of
  * the same load before the measured one), `roundMs` (12000, between rounds),
- * `superProducers` (0.85, the share of producers that are supernodes), `seed` (42), `out` (CSV of per-host ready times).
+ * `superProducers` (0.85, the share of producers that are supernodes), `idontwantBytes` (16384, the
+ * IDONTWANT size threshold; 0 sends it for every message, a huge value never), `dLazy` (D) and
+ * `gossipFactor` (0.25), the heartbeat IHAVE fan-out (0 and 0 send no IHAVE), `seed` (42),
+ * `out` (CSV of per-host ready times).
  */
 @Tag("simulation")
 class DcProofPropagationRunnerTest {
@@ -77,6 +80,9 @@ class DcProofPropagationRunnerTest {
         val dLow = prop("dLow")?.toInt() ?: 4
         val dHigh = prop("dHigh")?.toInt() ?: 12
         val heartbeat = prop("heartbeatMs")?.toLong() ?: 700
+        val idontwantBytes = prop("idontwantBytes")?.toInt() ?: GossipParams().iDontWantMinMessageSizeThreshold
+        val dLazy = prop("dLazy")?.toInt() ?: d
+        val gossipFactor = prop("gossipFactor")?.toDouble() ?: GossipParams().gossipFactor
         val headerCheck = (prop("headerCheckMs")?.toLong() ?: 0).milliseconds
         val seed = prop("seed")?.toLong() ?: 42
         // Rounds of the same load before the measured one, a slot apart, so that QUIC congestion
@@ -87,6 +93,9 @@ class DcProofPropagationRunnerTest {
         val gossipParams = GossipParams.builder().D(d).DLow(dLow).DHigh(dHigh).heartbeatInterval(heartbeat.millis)
             // a whole proof must fit one message
             .maxGossipMessageSize(proofBytes + 64 * 1024)
+            .iDontWantMinMessageSizeThreshold(idontwantBytes)
+            .DLazy(dLazy)
+            .gossipFactor(gossipFactor)
             .build()
         val network = DcNetworkBuilder.world(randomSeed = seed)
             .defaults {
@@ -196,7 +205,7 @@ class DcProofPropagationRunnerTest {
         println(
             "Proof propagation [$mode]: ${network.nodeCount} hosts ($superCount supernodes), ~$peers peers, " +
                 "$committees committees x $copies proofs of $proofBytes B released at $release into the slot; " +
-                (if (mode == "gossip") "gossip D=$d/$dLow/$dHigh heartbeat=${heartbeat}ms" else waggle!!.describe()) +
+                (if (mode == "gossip") "gossip D=$d/$dLow/$dHigh heartbeat=${heartbeat}ms IDONTWANT from $idontwantBytes B, IHAVE to max($dLazy, $gossipFactor of the rest)" else waggle!!.describe()) +
                 (if (warmup > 0) "; measured after $warmup warm-up rounds ${roundInterval.inWholeMilliseconds} ms apart" else "")
         )
         val sentSizes = DcDatagramSizes(network.nodeCount, from = releaseAt, until = runConfig.completeAt)
