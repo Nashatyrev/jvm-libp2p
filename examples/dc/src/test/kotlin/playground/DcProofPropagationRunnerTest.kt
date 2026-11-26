@@ -162,31 +162,35 @@ class DcProofPropagationRunnerTest {
         } else {
             emptyList()
         }
-        val waggle = if (mode != "waggle") null else DcProofBroadcast(
-            nodeCount = network.nodeCount,
-            aggregates = (0..warmup).flatMap { round ->
-                val publishers = producersOf(round)
-                (0 until proofCount).map { i ->
-                    DcProofAggregate.create(
-                        round * proofCount + i, i % committees, i / committees, copies, publishers[i],
-                        runConfig.slotTimes[round] + release, round.toLong(), proofBytes, seed
-                    )
-                }
-            },
-            completeAt = runConfig.completeAt,
-            // encoded pieces are not cached: 64 proofs x 3 copies x 3713 nodes would be ~140 GB
-            config = ProofBroadcastConfig(
-                pushPeers = prop("pushPeers")?.toInt() ?: 2,
-                announceInterval = java.time.Duration.ofMillis(prop("announceMs")?.toLong() ?: 50),
-                requestTimeout = java.time.Duration.ofMillis(prop("requestTimeoutMs")?.toLong() ?: 500),
-                cacheEncodedPieces = false,
-                alignAnnouncements = prop("alignAnnounce")?.toBoolean() ?: false
-            ),
-            headerVerification = headerCheck,
-            seed = seed,
-            queueLimit = prop("queueLimit")?.toInt() ?: 5000,
-            measureFrom = measuredFrom
-        )
+        val waggle = if (mode != "waggle") {
+            null
+        } else {
+            DcProofBroadcast(
+                nodeCount = network.nodeCount,
+                aggregates = (0..warmup).flatMap { round ->
+                    val publishers = producersOf(round)
+                    (0 until proofCount).map { i ->
+                        DcProofAggregate.create(
+                            round * proofCount + i, i % committees, i / committees, copies, publishers[i],
+                            runConfig.slotTimes[round] + release, round.toLong(), proofBytes, seed
+                        )
+                    }
+                },
+                completeAt = runConfig.completeAt,
+                // encoded pieces are not cached: 64 proofs x 3 copies x 3713 nodes would be ~140 GB
+                config = ProofBroadcastConfig(
+                    pushPeers = prop("pushPeers")?.toInt() ?: 2,
+                    announceInterval = java.time.Duration.ofMillis(prop("announceMs")?.toLong() ?: 50),
+                    requestTimeout = java.time.Duration.ofMillis(prop("requestTimeoutMs")?.toLong() ?: 500),
+                    cacheEncodedPieces = false,
+                    alignAnnouncements = prop("alignAnnounce")?.toBoolean() ?: false
+                ),
+                headerVerification = headerCheck,
+                seed = seed,
+                queueLimit = prop("queueLimit")?.toInt() ?: 5000,
+                measureFrom = measuredFrom
+            )
+        }
 
         println(
             "Proof propagation [$mode]: ${network.nodeCount} hosts ($superCount supernodes), ~$peers peers, " +
@@ -204,6 +208,7 @@ class DcProofPropagationRunnerTest {
             extraDatagramRecorder = sentSizes,
             onComplete = { _, datagrams -> trace = datagrams }
         )
+
         // What was sent from the measured round on, warm-up rounds left out
         fun measured(ids: Set<Int>? = null) = trace!!.totals(nodeIds = ids, from = measuredFrom, until = runConfig.completeAt)
 

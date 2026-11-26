@@ -160,7 +160,10 @@ class DcProofBroadcast(
         override fun start(simContext: SimContext, networkContext: NetworkContext): CompletableFuture<Unit> {
             ProofBroadcast.subscribe(waggle, TOPIC, App(), config, Random(seed * 104_729 + simNodeId))
                 .thenAccept { engine = it }
-                .exceptionally { System.err.println("proof broadcast node $simNodeId: subscribe failed: $it"); null }
+                .exceptionally {
+                    System.err.println("proof broadcast node $simNodeId: subscribe failed: $it")
+                    null
+                }
             byProducer[simNodeId].orEmpty().forEach { aggregate ->
                 after(aggregate.publishAt) {
                     record(aggregate.index)
