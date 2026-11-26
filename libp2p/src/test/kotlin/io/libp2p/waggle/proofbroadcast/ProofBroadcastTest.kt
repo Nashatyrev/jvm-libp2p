@@ -249,6 +249,41 @@ class ProofBroadcastTest {
     }
 
     @Test
+    fun `aligned announcements of several aggregates leave together`() {
+        val scheduler = VirtualScheduler()
+        val channel = RecordingTopicChannel(scheduler)
+        val app = TestProofBroadcastApp().also { it.clock = { scheduler.now } }
+        val engine = ProofBroadcast(app, config.copy(alignAnnouncements = true), Random(1)).also {
+            it.attach(channel)
+            scheduler.runDue()
+        }
+        val a = PeerId.random()
+        channel.subscribed += a
+        engine.onPeerSubscribed(a)
+        engine.onReceiveStreamOpened(a)
+        val other = TestAggregates.create(slot = 10, aggregatorIndex = 4)
+        fun receive(aggregate: TestAggregate, chunk: Int) {
+            val piece = ProofBroadcastWire.encodePiece(AggregatePiece(if (chunk == 0) aggregate.header else null, aggregate.chunks[chunk]))
+            engine.onMessage(a, ProofBroadcastWire.encode(aggregate.id, null, piece))
+            scheduler.runDue()
+        }
+        fun announced() = channel.take(a).mapNotNull { m -> m.metadata?.have?.let { m.id to it } }
+
+        receive(agg, 0)
+        // the first announcement leaves at once and starts the shared clock
+        assertThat(announced()).containsExactly(agg.id to bits(0))
+        scheduler.advanceByMillis(20)
+        receive(other, 0)
+        scheduler.advanceByMillis(10)
+        receive(agg, 1)
+        // the other aggregate waits for the shared clock, though it never announced before
+        assertThat(announced()).isEmpty()
+
+        scheduler.advanceByMillis(config.announceInterval.toMillis() - 30)
+        assertThat(announced()).containsExactlyInAnyOrder(agg.id to bits(0, 1), other.id to bits(0))
+    }
+
+    @Test
     fun `a chunk carries our metadata if it is news to the peer`() {
         val a = addPeer()
         val b = addPeer()
