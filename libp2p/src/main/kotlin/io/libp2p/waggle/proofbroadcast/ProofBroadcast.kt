@@ -51,12 +51,6 @@ class ProofBroadcast(
         var bytesSent = 0L
         var bytesReceived = 0L
         var sendErrors = 0L
-
-        /** Requested chunks not served, and pushes not made, as the send queue to the peer was long. */
-        var chunksHeldBack = 0L
-
-        /** Announcements put off, as the send queue to the peer was long. */
-        var announcementsHeldBack = 0L
         var aggregatesCompleted = 0L
         var aggregatesIncomplete = 0L
         val penalties = mutableMapOf<String, Long>()
@@ -452,10 +446,6 @@ class ProofBroadcast(
         if (send.isNotEmpty() && peers[peerId]?.sender == true) {
             val have = aggregate.have()
             for (index in send) {
-                if (!roomForChunk(peerId)) {
-                    stats.chunksHeldBack++
-                    continue
-                }
                 if (!aggregate.send(peerId, have, null, index)) break
                 stats.chunksServed++
             }
@@ -597,7 +587,6 @@ class ProofBroadcast(
             if (aggregate.announcementPending && aggregate.announcementDue(now)) {
                 aggregate.announcementPending = false
                 aggregate.lastAnnounced = now
-                // May set announcementPending again, for the peers it was held back from
                 aggregate.announce()
                 flushed = true
             }
@@ -607,27 +596,8 @@ class ProofBroadcast(
 
     private fun requestMissingChunks() {
         val now = now()
-        val busy = if (config.requestLeastBusyPeer) outstandingRequests(now) else null
-        aggregates.values.forEach { it.requestMissingChunks(now, busy) }
+        aggregates.values.forEach { it.requestMissingChunks(now) }
     }
-
-    /** The requests outstanding with each peer, over all aggregates. */
-    private fun outstandingRequests(now: Long): MutableMap<PeerId, Int> {
-        val outstanding = mutableMapOf<PeerId, Int>()
-        for (aggregate in aggregates.values) {
-            if (!aggregate.requestsChunks()) continue
-            val timeout = aggregate.requestTimeout()
-            for (chunk in aggregate.chunks) {
-                val from = (chunk as? Chunk.Unknown)?.requestedFrom ?: continue
-                if (now - chunk.requestedAt < timeout) outstanding.merge(from, 1, Int::plus)
-            }
-        }
-        return outstanding
-    }
-
-    private fun roomForChunk(peerId: PeerId) = config.maxQueuedForChunks.let { it == null || channel.queued(peerId) < it }
-
-    private fun roomForAnnouncement(peerId: PeerId) = config.maxQueuedForAnnouncements.let { it == null || channel.queued(peerId) < it }
 
     private fun penalize(peerId: PeerId, id: AggregateId?, reason: String) {
         if (id != null) {
@@ -884,11 +854,6 @@ class ProofBroadcast(
             while (true) {
                 val candidate = candidates.filter { it.remainingPushes > 0 && !it.skip.has(index) }.minByOrNull { it.queued } ?: return false
                 candidate.skip = candidate.skip or bit(index)
-                if (!roomForChunk(candidate.peerId)) {
-                    stats.chunksHeldBack++
-                    candidate.remainingPushes = 0
-                    continue
-                }
                 // If the chunk can't be sent to the peer, it is pushed to another one instead
                 if (send(candidate.peerId, have, null, index)) {
                     stats.chunksPushed++
@@ -910,12 +875,6 @@ class ProofBroadcast(
             if (invalid || have == 0L) return
             val aggregatePeer = peers[peerId]
             if (aggregatePeer != null && (aggregatePeer.banned || aggregatePeer.announced == have)) return
-            if (!roomForAnnouncement(peerId)) {
-                stats.announcementsHeldBack++
-                // Tried again at the next announcement
-                announcementPending = true
-                return
-            }
             if (send(peerId, have, null, null)) stats.announcementsSent++
         }
 
@@ -929,7 +888,7 @@ class ProofBroadcast(
          * each from one peer, the rarest first, and again from another peer once the request
          * timed out. While we hold no header, a single chunk is requested: it brings the header.
          */
-        fun requestMissingChunks(now: Long, busy: MutableMap<PeerId, Int>?) {
+        fun requestMissingChunks(now: Long) {
             if (!requestsChunks() || now - trackedSince < requestDelay) return
             requestRetryAt = null
             val holdsHeader = header is HeaderState.Held
@@ -967,9 +926,8 @@ class ProofBroadcast(
                 val timedOut = (chunks[index] as? Chunk.Unknown)?.requestedFrom
                 val chosen = candidates
                     .filter { it.outstanding < config.maxRequestsPerPeer && it.has.has(index) }
-                    .minWithOrNull(compareBy<RequestCandidate>({ it.peerId == timedOut }, { it.outstanding }, { busy?.get(it.peerId) ?: 0 })) ?: continue
+                    .minWithOrNull(compareBy<RequestCandidate>({ it.peerId == timedOut }, { it.outstanding })) ?: continue
                 chosen.outstanding++
-                busy?.merge(chosen.peerId, 1, Int::plus)
                 chosen.request = chosen.request or bit(index)
                 requests++
             }

@@ -28,14 +28,6 @@ import java.util.concurrent.CompletableFuture
  *   simulator of thousands of nodes needs to keep its memory in check
  * @param alignAnnouncements announce every aggregate on one shared [announceInterval] clock
  *   rather than one per aggregate, so that the announcements of several aggregates leave together
- * @param requestLeastBusyPeer among the peers a chunk can be requested from, prefer those with the
- *   fewest requests outstanding over all aggregates, so that peers that serve fast get more of them
- * @param maxQueuedForChunks when set, a chunk is served or pushed to a peer only while fewer
- *   messages than this wait in the send queue to that peer: a request that cannot be served
- *   right away is ignored, as the requester will ask another peer once it times out
- * @param maxQueuedForAnnouncements when set, chunks are announced to a peer only while fewer
- *   messages than this wait in the send queue to that peer; held back announcements are tried
- *   again at the next [announceInterval]. A node whose uplink is busy thus stops drawing requests
  */
 data class ProofBroadcastConfig(
     val pushPeers: Int = 2,
@@ -51,10 +43,7 @@ data class ProofBroadcastConfig(
     val headerVerificationTimeout: Duration = Duration.ofSeconds(2),
     val cleanUpInterval: Duration = Duration.ofSeconds(1),
     val cacheEncodedPieces: Boolean = true,
-    val alignAnnouncements: Boolean = false,
-    val requestLeastBusyPeer: Boolean = false,
-    val maxQueuedForChunks: Int? = null,
-    val maxQueuedForAnnouncements: Int? = null
+    val alignAnnouncements: Boolean = false
 )
 
 /** The outcome of the checks of a header. */
