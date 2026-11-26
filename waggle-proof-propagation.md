@@ -177,6 +177,37 @@ With every producer a supernode instead of 85% (four proofs per committee, warm)
 Waggle does not notice; gossip gains 0.1-0.2 s, as the first hop of each whole proof leaves on a
 1 Gbit/s uplink rather than a 50 Mbit/s one.
 
+## Where gossip's duplicates come from
+
+Kamil's whole-proof gossip sends 7.1-7.2 copies at every load; ours sends 5.5 with one proof per
+committee and fewer as the load grows (4.4 with four). Is his IDONTWANT off? His code says no: the
+patched rust gossipsub in leansim sends IDONTWANT for messages over 1,000 bytes, as the report
+states, and even drops forwards still queued for a peer when its IDONTWANT arrives. What does
+differ is the heartbeat: his gossip configs use 300 ms, ours 700 ms, and rust gossips to 6 peers
+per heartbeat (D_lazy) where jvm uses D, 8.
+
+One proof per committee, cold, mesh 8, seed 42; app bytes as multiples of one copy:
+
+| variant | p50 / p95 | (x) |
+|---|---|---|
+| ours: heartbeat 700 ms, IHAVE to 8, IDONTWANT on | 2.39 / 3.11 | 5.5 |
+| IDONTWANT off | 2.55 / 3.47 | 9.6 |
+| heartbeat 300 ms | 2.30 / 3.02 | 6.3 |
+| heartbeat 300 ms, IHAVE to 6 (Kamil's settings) | 2.27 / 3.01 | 6.0 |
+| no IHAVE at all | 2.39 / 3.04 | 3.6 |
+| Kamil | 2.31 / 3.16 | 7.2 |
+| four proofs, heartbeat 300 ms, IHAVE to 6 | 2.12 / 3.31 | 3.9 |
+| four proofs, Kamil | 2.31 / 3.73 | 7.2 |
+
+Without IDONTWANT we would send 9.6 copies, more than Kamil, so "off" does not fit. Pulls after
+IHAVE cost us about 1.9 copies; his 300 ms heartbeat adds a few tenths of a copy to that. Neither
+explains why his count stays at 7.2 as the load grows while ours falls. Ours falls because a host
+that is still downloading a proof hears IDONTWANT from the neighbours that already hold it, and
+under load downloads take longer. His count acts as if IDONTWANT often came too late. One candidate,
+not tested: his patched gossipsub handler takes the next frame off the end of its send queue
+(`send_queue.pop()` on a SmallVec, so last in, first out), which can put an IDONTWANT behind a
+200 kB forward to the same peer.
+
 ## Reproduce
 
 ```
