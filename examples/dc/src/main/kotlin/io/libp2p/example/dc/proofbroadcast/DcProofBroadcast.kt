@@ -91,7 +91,8 @@ class DcProofBroadcast(
     private val completeAt: Duration,
     private val config: ProofBroadcastConfig = ProofBroadcastConfig(),
     private val headerVerification: Duration = ZERO,
-    private val seed: Long = 1
+    private val seed: Long = 1,
+    private val queueLimit: Int = WaggleConfig().maxConnectionQueueLimit
 ) {
     /** When each node first held each aggregate, in nanoseconds of simulated time; -1 if never. */
     private val completedAt = AtomicLongArray(nodeCount * aggregates.size).also { a -> (0 until a.length()).forEach { a.set(it, -1) } }
@@ -129,7 +130,7 @@ class DcProofBroadcast(
         override fun createProtocols(context: SimContext): List<ProtocolBinding<*>> {
             this.context = context
             waggle = Waggle(
-                WaggleConfig(maxProtobufSize = ProofBroadcastWire.MAX_MESSAGE_SIZE),
+                WaggleConfig(maxConnectionQueueLimit = queueLimit, maxProtobufSize = ProofBroadcastWire.MAX_MESSAGE_SIZE),
                 context.scheduler.toScheduledExecutorService(),
                 Random(seed * 7919 + simNodeId),
                 context.timer.toCurrentTimeSupplier(),
@@ -211,7 +212,8 @@ class DcProofBroadcast(
         "announce every ${config.announceInterval.toMillis()} ms, requests from ${config.requestDelay.toMillis()} ms, " +
         "header check $headerVerification" +
         (if (config.alignAnnouncements) ", aligned announcements" else "") +
-        (if (config.requestLeastBusyPeer) ", requests to the least busy peer" else "")
+        (if (config.requestLeastBusyPeer) ", requests to the least busy peer" else "") +
+        ", at most $queueLimit messages queued per connection"
 
     companion object {
         const val TOPIC = "/eth2/00000000/beacon_aggregate_and_proof/ssz_snappy"

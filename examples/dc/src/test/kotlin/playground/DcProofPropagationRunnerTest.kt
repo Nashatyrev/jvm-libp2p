@@ -52,7 +52,7 @@ import kotlin.time.Duration.Companion.seconds
  * `peers` (34), `committees` (16), `copies` (4), `proofBytes` (200000), `releaseMs` (1000, into
  * the slot), `d`/`dLow`/`dHigh` (8/4/12, the report's mesh-8 setting), `heartbeatMs` (700),
  * `headerCheckMs` (0), `pushPeers` (2), `announceMs` (50), `requestTimeoutMs` (500, plus 16 us per chunk
- * byte), `alignAnnounce` (false), `leastBusy` (false), `seed` (42), `out` (CSV of per-host ready times).
+ * byte), `alignAnnounce` (false), `leastBusy` (false), `queueLimit` (5000 messages per connection), `seed` (42), `out` (CSV of per-host ready times).
  */
 @Tag("simulation")
 class DcProofPropagationRunnerTest {
@@ -159,7 +159,8 @@ class DcProofPropagationRunnerTest {
                 requestLeastBusyPeer = prop("leastBusy")?.toBoolean() ?: false
             ),
             headerVerification = headerCheck,
-            seed = seed
+            seed = seed,
+            queueLimit = prop("queueLimit")?.toInt() ?: 5000
         )
 
         println(
