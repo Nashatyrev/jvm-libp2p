@@ -151,6 +151,32 @@ keeps the congestion windows over the gap), or his gossip is slower for another 
 rust-libp2p's gossipsub or the country latencies. That decides which side is faster at the
 median, and is worth asking him.
 
+## Gossip with mesh 4, and every producer a supernode
+
+Kamil also ran gossip with mesh 3/4/6, with four proofs per committee only. Seed 42, warm unless
+marked; app bytes as multiples of one copy:
+
+| proofs / committee | mesh 4 p50 / p95 | (x) | mesh 8 p50 / p95 | (x) | Waggle tuned p50 / p95 |
+|---|---|---|---|---|---|
+| 1 | 1.73 / 2.28 | 3.9 | 1.52 / 2.24 | 5.1 | 1.66 / 2.00 |
+| 2 | 1.85 / 2.76 | 4.0 | 1.64 / 2.65 | 4.6 | 2.10 / 2.45 |
+| 4 | 2.05 / 3.39 | 3.8 | 1.74 / 2.99 | 4.2 | 2.69 / 3.19 |
+| 4, cold | 2.66 / 3.79 | 4.0 | 2.31 / 3.57 | 4.4 | 2.84 / 3.24 |
+
+Mesh 4 is 0.2-0.3 s slower than mesh 8 and sends a little less. Cold, it again lands where Kamil's
+mesh-4 run does (2.58 / 4.19 s, 5.6x).
+
+With every producer a supernode instead of 85% (four proofs per committee, warm):
+
+| | 85% supernodes p50 / p95 | all supernodes p50 / p95 |
+|---|---|---|
+| Waggle tuned | 2.69 / 3.19 | 2.68 / 3.18 |
+| gossip, mesh 8 | 1.74 / 2.99 | 1.61 / 2.79 |
+| gossip, mesh 4 | 2.05 / 3.39 | 1.97 / 3.22 |
+
+Waggle does not notice; gossip gains 0.1-0.2 s, as the first hop of each whole proof leaves on a
+1 Gbit/s uplink rather than a 50 Mbit/s one.
+
 ## Reproduce
 
 ```
@@ -161,6 +187,7 @@ median, and is worth asking him.
 ```
 
 `-Ddc.proof.mode=gossip` for the gossip side; leave out `alignAnnounce` and `queueLimit` for the
-first run's Waggle and `warmup` for a cold network. The other switches are in the runner's KDoc.
+first run's Waggle and `warmup` for a cold network; `-Ddc.proof.d=4 -Ddc.proof.dLow=3 -Ddc.proof.dHigh=6` for mesh 4 and
+`-Ddc.proof.superProducers=1.0` for supernode producers only. The other switches are in the runner's KDoc.
 A 1,000-host run takes 1-13 minutes on the Mac Studio, the first run's Waggle up to 26, and peaks
 near 320 GB.
