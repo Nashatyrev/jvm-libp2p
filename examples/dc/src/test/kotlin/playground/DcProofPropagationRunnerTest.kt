@@ -300,8 +300,14 @@ class DcProofPropagationRunnerTest {
             fun avg(a: java.util.concurrent.atomic.AtomicLongArray) = (0 until a.length()).sumOf { a.get(it) }.toDouble() / a.length()
             println(
                 "pull: app bytes sent/host=%.2f MB, announcements/host=%.0f fetches/host=%.1f (failed %.2f) served/host=%.1f missing/host=%.2f duplicate proofs/host=%.2f send errors/host=%.2f".format(
-                    avg(pull.bytesSent) / 1e6, avg(pull.announcementsSent), avg(pull.fetchesSent), avg(pull.fetchesFailed),
-                    avg(pull.proofsServed), avg(pull.missingSent), avg(pull.duplicateProofs), avg(pull.sendErrors)
+                    avg(pull.bytesSent) / 1e6,
+                    avg(pull.announcementsSent),
+                    avg(pull.fetchesSent),
+                    avg(pull.fetchesFailed),
+                    avg(pull.proofsServed),
+                    avg(pull.missingSent),
+                    avg(pull.duplicateProofs),
+                    avg(pull.sendErrors)
                 )
             )
             println("udp packets sent/host=%.0f".format(measured().packetsSent.toDouble() / network.nodeCount))
