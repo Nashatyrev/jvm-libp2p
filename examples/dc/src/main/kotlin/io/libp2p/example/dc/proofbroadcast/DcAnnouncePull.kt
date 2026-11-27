@@ -310,7 +310,7 @@ class DcAnnouncePull(
             /** The connection to each peer the requests go over. */
             private val connections = LinkedHashMap<PeerId, Connection>()
             private val protocol = RequestProtocol()
-            override val binding = StrictProtocolBinding<Requester>(STREAM_PROTOCOL, protocol)
+            override val binding = object : StrictProtocolBinding<Requester>(STREAM_PROTOCOL, protocol) {}
 
             override fun start(networkContext: NetworkContext) {
                 val host = networkContext.myHost
