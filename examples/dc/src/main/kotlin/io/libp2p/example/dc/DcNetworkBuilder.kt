@@ -197,6 +197,21 @@ class DcNetworkBuilder<R>(
             )
         }
 
+        /** Builder over leansim's latencies by country, see [DcLeansimCountries]; place groups with its weights. */
+        fun leansimCountries(
+            maxQueueWaitTime: Duration = UdpSimNetworkDefaults.MAX_QUEUE_WAIT_TIME,
+            randomSeed: Long = 0,
+            subnetCount: Int = DEFAULT_SUBNET_COUNT,
+            subnetCounts: Map<DcSlotMessageType, Int> = emptyMap()
+        ): DcNetworkBuilder<String> =
+            DcNetworkBuilder(
+                DcLeansimCountries.DESCRIPTOR.scaledBy(System.getProperty("dc.latencyScale")?.toDouble() ?: 1.0),
+                maxQueueWaitTime,
+                randomSeed,
+                subnetCount,
+                subnetCounts
+            )
+
         /** Builder over the simulator's six-continent world model. */
         fun world(
             maxQueueWaitTime: Duration = UdpSimNetworkDefaults.MAX_QUEUE_WAIT_TIME,

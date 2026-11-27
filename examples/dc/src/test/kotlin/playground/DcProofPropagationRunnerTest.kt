@@ -5,6 +5,7 @@ import io.libp2p.example.dc.Bandwidths
 import io.libp2p.example.dc.Bandwidths.mbitPerSecond
 import io.libp2p.example.dc.DcDatagramSizes
 import io.libp2p.example.dc.DcLink
+import io.libp2p.example.dc.DcLeansimCountries
 import io.libp2p.example.dc.DcNetworkBuilder
 import io.libp2p.example.dc.DcRunConfig
 import io.libp2p.example.dc.DcScenario
@@ -59,7 +60,8 @@ import kotlin.time.Duration.Companion.seconds
  * `headerCheckMs` (0), `pushPeers` (2), `announceMs` (50), `requestTimeoutMs` (500, plus 16 us per chunk
  * byte), `alignAnnounce` (false), `queueLimit` (5000 messages per connection), `warmup` (0 rounds of
  * the same load before the measured one), `roundMs` (12000, between rounds),
- * `superProducers` (0.85, the share of producers that are supernodes), `idontwantBytes` (16384, the
+ * `superProducers` (0.85, the share of producers that are supernodes), `latency` (world | leansim, see
+ * [DcLeansimCountries]), `idontwantBytes` (16384, the
  * IDONTWANT size threshold; 0 sends it for every message, a huge value never), `dLazy` (D) and
  * `gossipFactor` (0.25), the heartbeat IHAVE fan-out (0 and 0 send no IHAVE), `seed` (42),
  * `out` (CSV of per-host ready times).
@@ -101,22 +103,30 @@ class DcProofPropagationRunnerTest {
             .DLazy(dLazy)
             .gossipFactor(gossipFactor)
             .build()
-        val network = DcNetworkBuilder.world(randomSeed = seed)
+        // Regions: the six-continent world, or leansim's countries placed by its host weights
+        fun <R> build(builder: DcNetworkBuilder<R>, weights: Map<R, Double>?) = builder
             .defaults {
                 this.gossipParams = gossipParams
                 this.peers = peers
             }
             .addGroup(count = superCount) {
                 name = "supernodes"
-                spreadOverRegions()
+                if (weights == null) spreadOverRegions() else regionWeights = weights
                 bandwidth = Bandwidths.DATACENTER
             }
             .addGroup(count = nodeCount - superCount) {
                 name = "regular"
-                spreadOverRegions()
+                if (weights == null) spreadOverRegions() else regionWeights = weights
                 bandwidth = DcLink(download = mbitPerSecond(100), upload = mbitPerSecond(50))
             }
             .build()
+        val latencyModel = prop("latency") ?: "world"
+        require(latencyModel == "world" || latencyModel == "leansim") { "latency must be world or leansim, got $latencyModel" }
+        val network = if (latencyModel == "leansim") {
+            build(DcNetworkBuilder.leansimCountries(randomSeed = seed), DcLeansimCountries.WEIGHTS)
+        } else {
+            build(DcNetworkBuilder.world(randomSeed = seed), null)
+        }
         val graph = network.peerGraph(minPeersPerSubnet = 1, randomSeed = seed)
 
         // Producers: distinct hosts, superProducers of them supernodes (85%, as in the report)
@@ -226,7 +236,7 @@ class DcProofPropagationRunnerTest {
         }
 
         println(
-            "Proof propagation [$mode]: ${network.nodeCount} hosts ($superCount supernodes), ~$peers peers, " +
+            "Proof propagation [$mode]: ${network.nodeCount} hosts ($superCount supernodes), ~$peers peers, $latencyModel latencies, " +
                 "$committees committees x $copies proofs of $proofBytes B released at $release into the slot; " +
                 (if (mode == "gossip") "gossip D=$d/$dLow/$dHigh heartbeat=${heartbeat}ms IDONTWANT from $idontwantBytes B, IHAVE to max($dLazy, $gossipFactor of the rest)" else waggle?.describe() ?: pull!!.describe()) +
                 (if (warmup > 0) "; measured after $warmup warm-up rounds ${roundInterval.inWholeMilliseconds} ms apart" else "")
