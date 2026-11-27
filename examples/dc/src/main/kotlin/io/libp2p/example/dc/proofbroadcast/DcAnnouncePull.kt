@@ -102,6 +102,15 @@ class DcAnnouncePull(
     val duplicateProofs = AtomicLongArray(nodeCount)
     val sendErrors = AtomicLongArray(nodeCount)
 
+    /**
+     * With [DcPullTransport.STREAMS], per answered request: its kind ([isFetch]), nanoseconds from
+     * opening the stream until negotiation was over and the request could be written, and from
+     * then until the answer was read.
+     */
+    class RequestTiming(val isFetch: Boolean, val negotiationNanos: Long, val answerNanos: Long)
+
+    val requestTimings = java.util.concurrent.ConcurrentLinkedQueue<RequestTiming>()
+
     private val byProducer = proofs.groupBy { it.producer }
     private val proofBytes = proofs.maxOf { it.data.size }
 
@@ -348,8 +357,9 @@ class DcAnnouncePull(
                     requestFailed(peer, kind, proof)
                     return
                 }
+                val openedAt = now()
                 connection.muxerSession().createStream(binding).controller
-                    .thenAccept { requester -> guarded { requester.send(kind, proof) { requestFailed(peer, kind, proof) } } }
+                    .thenAccept { requester -> guarded { requester.send(kind, proof, openedAt) { requestFailed(peer, kind, proof) } } }
                     .exceptionally {
                         guarded { requestFailed(peer, kind, proof) }
                         null
@@ -372,18 +382,25 @@ class DcAnnouncePull(
                 val active = CompletableFuture<Requester>()
                 private var onFailure: (() -> Unit)? = null
                 private var answered = false
+                private var kind: Byte = 0
+                private var openedAt = 0L
+                private var sentAt = 0L
 
                 override fun onActivated(stream: Stream) {
                     active.complete(this)
                 }
 
-                fun send(kind: Byte, proof: Int, onFailure: () -> Unit) {
+                fun send(kind: Byte, proof: Int, openedAt: Long, onFailure: () -> Unit) {
                     this.onFailure = onFailure
+                    this.kind = kind
+                    this.openedAt = openedAt
+                    sentAt = now()
                     stream.writeAndFlush(frame(kind, proof))
                 }
 
                 override fun onMessage(stream: Stream, msg: ByteBuf) = guarded {
                     answered = true
+                    if (measuring()) requestTimings += RequestTiming(this.kind == FETCH, sentAt - openedAt, now() - sentAt)
                     val kind = msg.readByte()
                     val proof = proofOf(msg.readInt())
                     stream.close()

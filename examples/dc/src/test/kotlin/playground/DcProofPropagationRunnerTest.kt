@@ -315,6 +315,25 @@ class DcProofPropagationRunnerTest {
                 )
             )
             println("udp packets sent/host=%.0f".format(measured().packetsSent.toDouble() / network.nodeCount))
+            listOf(false to "announce", true to "fetch").forEach { (isFetch, label) ->
+                val timings = pull.requestTimings.filter { it.isFetch == isFetch }
+                fun ms(values: List<Long>, q: Double) = values.sorted().let { if (it.isEmpty()) Double.NaN else it[minOf(it.size - 1, (q * it.size).toInt())] / 1e6 }
+                val negotiation = timings.map { it.negotiationNanos }
+                val answer = timings.map { it.answerNanos }
+                if (timings.isNotEmpty()) {
+                    println(
+                        "stream timing $label (%d): negotiation p10/p50/p90 %.0f/%.0f/%.0f ms, answer p10/p50/p90 %.0f/%.0f/%.0f ms".format(
+                            timings.size,
+                            ms(negotiation, 0.1),
+                            ms(negotiation, 0.5),
+                            ms(negotiation, 0.9),
+                            ms(answer, 0.1),
+                            ms(answer, 0.5),
+                            ms(answer, 0.9)
+                        )
+                    )
+                }
+            }
         } else {
             println("gossip (all rounds): publish bytes sent/host=%.2f MB, all gossip bytes sent/host=%.2f MB; measured round: udp packets sent/host=%.0f".format(report.gossipPublishBytesSent / 1e6 / network.nodeCount, report.gossipBytesSent / 1e6 / network.nodeCount, measured().packetsSent.toDouble() / network.nodeCount))
             // Every round alike: per host and proof, averaged over all rounds
