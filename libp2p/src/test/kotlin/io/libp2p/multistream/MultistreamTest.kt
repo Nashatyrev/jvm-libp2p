@@ -172,8 +172,9 @@ class MultistreamTest {
             buf.release()
         }
         if (echoByteByByte) {
-            while (answer.isReadable) initiator.writeInbound(answer.readRetainedSlice(1))
-            answer.release()
+            // the negotiation answer a byte at a time; Echo itself is unframed, so its payload in one piece
+            while (answer.readableBytes() > "Hello!".length) initiator.writeInbound(answer.readRetainedSlice(1))
+            initiator.writeInbound(answer)
         } else {
             initiator.writeInbound(answer)
         }
