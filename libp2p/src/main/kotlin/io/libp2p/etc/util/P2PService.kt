@@ -20,6 +20,13 @@ import java.util.concurrent.atomic.AtomicLong
 
 private val logger = LoggerFactory.getLogger(P2PService::class.java)
 
+/**
+ * `-Dlibp2p.p2pservice.ignoreWritability=true` writes queued messages out at once, as if the
+ * channel were always writable, so they wait in the transport's buffers rather than here; for
+ * simulations comparing with stacks whose transport accepts every write.
+ */
+private val IGNORE_WRITABILITY = System.getProperty("libp2p.p2pservice.ignoreWritability") == "true"
+
 /** The lane of a peer's regular stream, see [P2PService.StreamHandler.lane] */
 const val MAIN_LANE = 0
 
@@ -306,7 +313,7 @@ abstract class P2PService(
             val context = ctx ?: return
             var flushed = false
 
-            while (context.channel().isWritable && pendingWrites.isNotEmpty()) {
+            while ((IGNORE_WRITABILITY || context.channel().isWritable) && pendingWrites.isNotEmpty()) {
                 val pendingWrite = pendingWrites.peek()
                 try {
                     val msg = pendingWrite.nextMessageOrNull()
