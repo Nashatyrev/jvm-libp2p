@@ -364,8 +364,14 @@ class DcAnnouncePull(
 
             /** The requesting end of a stream: one request, one answer. */
             inner class Requester(private val stream: Stream) : ProtocolMessageHandler<ByteBuf> {
+                /** Completes once negotiation is over and a write reaches the peer's handler. */
+                val active = CompletableFuture<Requester>()
                 private var onFailure: (() -> Unit)? = null
                 private var answered = false
+
+                override fun onActivated(stream: Stream) {
+                    active.complete(this)
+                }
 
                 fun send(kind: Byte, proof: Int, onFailure: () -> Unit) {
                     this.onFailure = onFailure
@@ -384,7 +390,10 @@ class DcAnnouncePull(
                     }
                 }
 
-                override fun onClosed(stream: Stream) = guarded { if (!answered) onFailure?.invoke() }
+                override fun onClosed(stream: Stream) = guarded {
+                    active.completeExceptionally(IllegalStateException("stream closed before it was active"))
+                    if (!answered) onFailure?.invoke()
+                }
             }
 
             /** The answering end of a stream. */
@@ -415,7 +424,7 @@ class DcAnnouncePull(
                 override fun onStartInitiator(stream: Stream): CompletableFuture<Requester> {
                     val requester = Requester(stream)
                     stream.pushHandler(requester)
-                    return CompletableFuture.completedFuture(requester)
+                    return requester.active
                 }
 
                 override fun onStartResponder(stream: Stream): CompletableFuture<Requester> {
