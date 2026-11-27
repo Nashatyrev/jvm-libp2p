@@ -30,6 +30,9 @@ application-driven Waggle topic. The runner is `DcProofPropagationRunnerTest`.
   Waggle ahead at every load; whether his gossip is as warm as ours is the open question.
 - **Announce and pull** of whole proofs, which leads Kamil's updated report, runs on our Waggle at
   1.75 / 2.45 s warm with four proofs per committee and one copy per host: the best p95 we have.
+  Kamil's version opens a stream per request; ours done that way is 0.6-0.9 s slower, all of it
+  round trips. Our latency model is 2.4 times his (146 against 61 ms one way); at his latencies
+  the stream version is within 0.15 s of him and the Waggle version 0.25 s ahead.
 - **Gossip duplicates**: Kamil's gossip sends ~7 copies at every load, ours 4-6. Running his code
   on our network shape shows why: rust-libp2p hands every forward to quinn at once, so IDONTWANT
   never cancels one, while ours waits for the QUIC stream to be writable and drops queued forwards
@@ -262,11 +265,21 @@ beats every other strategy: with four proofs per committee 1.43 / 1.48 s at the 
   later announcers wait as fallbacks, tried when a fetch fails or times out (10 s);
 - a host serves every fetch it gets, without limit.
 
-`-Ddc.proof.mode=pull` runs the same protocol on our Waggle
-([DcAnnouncePull](examples/dc/src/main/kotlin/io/libp2p/example/dc/proofbroadcast/DcAnnouncePull.kt)):
-announcements, fetches and "missing" answers on one application-driven topic, proofs on another,
-so that each is its own QUIC stream and an announcement need not wait behind a proof, as his
-request-response streams need not. A host serves the fetches on one connection in order.
+Kamil's version does not use Waggle: it runs on rust-libp2p's `request_response` (CBOR, protocol
+`/leansim/subnet-proof-bench/1`), so every announcement and every fetch opens a QUIC stream of
+its own, negotiates the protocol with multistream-select (one round trip) and reads one answer.
+
+`-Ddc.proof.mode=pull` runs the same protocol in
+[DcAnnouncePull](examples/dc/src/main/kotlin/io/libp2p/example/dc/proofbroadcast/DcAnnouncePull.kt),
+over either of two transports (`-Ddc.proof.pullTransport`):
+
+- `waggle` (default): announcements, fetches and "missing" answers on one application-driven
+  Waggle topic, proofs on another, each a long-lived stream per connection; a host serves the
+  fetches on one connection in order;
+- `streams`: as Kamil, one libp2p stream per request (`/leanvm/proof-pull/1`), negotiated the
+  same way, answered and closed; answers to several fetches go out side by side.
+
+Waggle topics, first:
 
 1,000 hosts, seed 42 unless marked; app bytes as multiples of one copy:
 
@@ -285,6 +298,43 @@ a quarter of the bytes, and our tuned Waggle by 0.9 s. Cold it matches Kamil; wa
 behind him, as is our gossip behind his at p50. One proof per committee has a long tail: a regular
 producer serves its 34 peers one after another at 50 Mbit/s, 32 ms each.
 
+One stream per request, as Kamil's, is slower, and further from him:
+
+| 1,000 hosts, seed 42 | Waggle topics | stream per request | Kamil |
+|---|---|---|---|
+| warm, four proofs per committee | 1.75 / 2.45 | 2.39 / 3.38 | 1.43 / 2.03 |
+| warm, four, seed 43 | 1.83 / 2.66 | 2.62 / 3.61 | 1.48 / 2.07 |
+| warm, two | 2.05 / 3.13 | 2.87 / 3.97 | |
+| warm, one | 2.45 / 4.21 | 3.38 / 4.64 | |
+| cold, four | 2.10 / 2.91 | 2.96 / 4.21 | 2.12 / 3.28 |
+
+Both fetch each proof once; the streams send 1.7 times the UDP packets, most of them under 80
+bytes (negotiation, acknowledgements, stream ends). Serving proofs one after another rather than
+in turns (`-Ddc.proof.pullSequential=true`: 2.39 / 3.29 s) and Kamil's flow-control windows of 15
+MB per connection and 10 MB per stream (`-Dlibp2p.quic.initialMaxData=15000000
+-Dlibp2p.quic.initialMaxStreamData=10000000`: 2.42 / 3.35 s, Waggle topics 1.73 / 2.48 s) change
+nothing. What a stream per request costs is round trips: a host's announcement reaches a peer
+1.5 round trips after it got the proof rather than half of one, and a fetch waits 2 round trips
+for its first byte rather than 1. That is 2 more round trips per hop, and Kamil pays them too.
+
+### Latency explains the rest
+
+Our six-continent model has a mean one-way latency between peers of 146 ms (round trip about
+290 ms); the country-based latencies of Kamil's Shadow runs, measured on a 400-host network his
+code generated, have 61 ms (p90 121 ms). With every latency scaled by 0.42
+(`-Ddc.latencyScale=0.42`), four proofs per committee, seed 42:
+
+| | warm | cold | Kamil warm | Kamil cold |
+|---|---|---|---|---|
+| announce and pull, Waggle topics | 1.18 / 1.77 | | 1.43 / 2.03 | 2.12 / 3.28 |
+| announce and pull, stream per request | 1.59 / 2.42 | 1.88 / 2.73 | 1.43 / 2.03 | 2.12 / 3.28 |
+| gossip, mesh 8 | 1.51 / 2.66 | | 1.67 / 3.17 | 2.31 / 3.73 |
+
+At his latencies our implementation of his protocol lands within 0.15 s of him at the median
+(0.4 s at p95, on 1,000 hosts against his 3,713), and on Waggle topics it is 0.25 s faster than
+his. Latency mattered more for announce and pull than for gossip because it pays more round trips
+per hop; this is also why our gossip looked relatively better against it under the default model.
+
 ## Reproduce
 
 ```
@@ -296,7 +346,9 @@ producer serves its 34 peers one after another at 50 Mbit/s, 32 ms each.
 
 `-Ddc.proof.mode=gossip` for the gossip side; leave out `alignAnnounce` and `queueLimit` for the
 first run's Waggle and `warmup` for a cold network; `-Ddc.proof.d=4 -Ddc.proof.dLow=3 -Ddc.proof.dHigh=6` for mesh 4 and
-`-Ddc.proof.superProducers=1.0` for supernode producers only, `-Ddc.proof.mode=pull` for announce and pull,
+`-Ddc.proof.superProducers=1.0` for supernode producers only, `-Ddc.proof.mode=pull` for announce and pull
+(`-Ddc.proof.pullTransport=streams -Dlibp2p.quic.initialMaxStreams=256` for a stream per request),
+`-Ddc.latencyScale=0.42` for leansim's latencies,
 `-Dlibp2p.p2pservice.ignoreWritability=true` for gossip that writes every forward at once. The other switches are in the runner's KDoc.
 A 1,000-host run takes 1-13 minutes on the Mac Studio, the first run's Waggle up to 26, and peaks
 near 320 GB.
