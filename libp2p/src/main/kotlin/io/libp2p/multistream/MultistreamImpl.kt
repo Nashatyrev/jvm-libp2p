@@ -19,7 +19,9 @@ class MultistreamImpl<TController>(
      * If set, protocols matching it are offered `/snappy-stream` compressed first (see
      * [SnappyStreamCompression]), and compressed streams are accepted for every local protocol.
      */
-    val streamCompression: ProtocolMatcher? = null
+    val streamCompression: ProtocolMatcher? = null,
+    /** As an initiator with a single protocol, settle on it without a round trip; see [Negotiator.LazyRequesterHandler]. */
+    val lazyInitiator: Boolean = Negotiator.LAZY_BY_DEFAULT
 ) : Multistream<TController> {
 
     private fun announcedProtocols(): List<ProtocolId> {
@@ -47,6 +49,7 @@ class MultistreamImpl<TController>(
                 if (ch.isInitiator) {
                     Negotiator.createRequesterInitializer(
                         negotiationTimeLimit,
+                        lazyInitiator,
                         *announcedProtocols().toTypedArray()
                     )
                 } else {

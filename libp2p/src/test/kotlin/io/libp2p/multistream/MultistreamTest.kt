@@ -147,4 +147,38 @@ class MultistreamTest {
 
         )
     }
+
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `lazy initiator writes its data with the proposal and strips the echo`(echoByteByByte: Boolean) {
+        val initiator = TestStreamChannel(
+            true,
+            Echo(),
+            LoggingHandler("1", LogLevel.ERROR),
+            multistreamProtocol = MultistreamProtocolDebugV1().withLazyInitiator()
+        )
+        val responder = TestStreamChannel(false, Echo(), LoggingHandler("2", LogLevel.ERROR))
+
+        // settled before anything came back: the request leaves together with the proposal
+        Assertions.assertTrue(initiator.controllerFuture.isDone)
+        val response = initiator.controllerFuture.get().echo("Hello!")
+        while (true) responder.writeInbound(initiator.readOutbound<ByteBuf>() ?: break)
+
+        // the responder answers the proposal and the request in one go
+        val answer = Unpooled.buffer()
+        while (true) {
+            val buf = responder.readOutbound<ByteBuf>() ?: break
+            answer.writeBytes(buf)
+            buf.release()
+        }
+        if (echoByteByByte) {
+            while (answer.isReadable) initiator.writeInbound(answer.readRetainedSlice(1))
+            answer.release()
+        } else {
+            initiator.writeInbound(answer)
+        }
+
+        Assertions.assertEquals("Hello!", response.get())
+        Assertions.assertTrue(initiator.isOpen)
+    }
 }

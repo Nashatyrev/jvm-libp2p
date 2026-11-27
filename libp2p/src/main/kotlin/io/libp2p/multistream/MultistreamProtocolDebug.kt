@@ -14,20 +14,25 @@ class MultistreamProtocolDebugV1(
     private val negotiationTimeLimit: Duration = DEFAULT_NEGOTIATION_TIME_LIMIT,
     private val preHandler: P2PChannelHandler<*>? = null,
     private val postHandler: P2PChannelHandler<*>? = null,
-    private val streamCompression: ProtocolMatcher? = null
+    private val streamCompression: ProtocolMatcher? = null,
+    private val lazyInitiator: Boolean = Negotiator.LAZY_BY_DEFAULT
 ) : MultistreamProtocolDebug {
 
     override val version = "1.0.0"
 
     override fun <TController> createMultistream(bindings: List<ProtocolBinding<TController>>) =
-        MultistreamImpl(bindings, preHandler, postHandler, negotiationTimeLimit, streamCompression)
+        MultistreamImpl(bindings, preHandler, postHandler, negotiationTimeLimit, streamCompression, lazyInitiator)
 
     override fun copyWithHandlers(
         preHandler: P2PChannelHandler<*>?,
         postHandler: P2PChannelHandler<*>?
-    ): MultistreamProtocol = MultistreamProtocolDebugV1(negotiationTimeLimit, preHandler, postHandler, streamCompression)
+    ): MultistreamProtocol = MultistreamProtocolDebugV1(negotiationTimeLimit, preHandler, postHandler, streamCompression, lazyInitiator)
 
     /** Offers and accepts `/snappy-stream` compression for the protocols matching [matcher], see [MultistreamImpl.streamCompression]. */
     fun withStreamCompression(matcher: ProtocolMatcher?) =
-        MultistreamProtocolDebugV1(negotiationTimeLimit, preHandler, postHandler, matcher)
+        MultistreamProtocolDebugV1(negotiationTimeLimit, preHandler, postHandler, matcher, lazyInitiator)
+
+    /** Settles on a single proposed protocol without a round trip, see [Negotiator.LazyRequesterHandler]. */
+    fun withLazyInitiator(lazy: Boolean = true) =
+        MultistreamProtocolDebugV1(negotiationTimeLimit, preHandler, postHandler, streamCompression, lazy)
 }
