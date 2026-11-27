@@ -32,7 +32,10 @@ application-driven Waggle topic. The runner is `DcProofPropagationRunnerTest`.
   1.75 / 2.45 s warm with four proofs per committee and one copy per host: the best p95 we have.
   Kamil's version opens a stream per request; ours done that way is 0.6-0.9 s slower, all of it
   round trips. Our latency model is 2.4 times his (146 against 61 ms one way); at his latencies
-  the stream version is within 0.15 s of him and the Waggle version 0.25 s ahead.
+  the stream version is within 0.15 s of him and the Waggle version 0.25 s ahead. Both sides
+  negotiate every stream in one round trip (multistream-select `V1`); with a 0-RTT negotiation
+  (`-Dlibp2p.multistream.lazy=true`, as rust-libp2p's `V1Lazy`) the stream version gets two
+  thirds of the way back to Waggle.
 - **Gossip duplicates**: Kamil's gossip sends ~7 copies at every load, ours 4-6. Running his code
   on our network shape shows why: rust-libp2p hands every forward to quinn at once, so IDONTWANT
   never cancels one, while ours waits for the QUIC stream to be writable and drops queued forwards
@@ -327,6 +330,29 @@ be written takes 50 / 295 / 545 ms (p10 / p50 / p90), exactly what a tiny acknow
 afterwards (50 / 295 / 495 ms). A `V1Lazy`-style negotiation would remove the 2 extra round trips
 per hop, which is what keeps Waggle's long-lived streams ahead.
 
+`-Dlibp2p.multistream.lazy=true` gives jvm-libp2p that negotiation: an initiator proposing a
+single protocol settles on it at once and its first write follows the proposal, while a small
+handler checks and drops the responder's echo (`Negotiator.LazyRequesterHandler`; the responder
+side and the wire are unchanged). Negotiation then takes 0 ms, and a stream per request comes
+most of the way back:
+
+| 1,000 hosts, seed 42 | Waggle topics | stream, V1 | stream, 0-RTT | Kamil (V1) |
+|---|---|---|---|---|
+| warm, four proofs per committee | 1.75 / 2.45 | 2.39 / 3.38 | 1.92 / 2.84 | 1.43 / 2.03 |
+| warm, four, seed 43 | 1.83 / 2.66 | 2.62 / 3.61 | 2.06 / 3.18 | 1.48 / 2.07 |
+| warm, two | 2.05 / 3.13 | 2.87 / 3.97 | 2.16 / 3.58 | |
+| warm, one | 2.45 / 4.21 | 3.38 / 4.64 | 2.41 / 4.82 | |
+| cold, four | 2.10 / 2.91 | 2.96 / 4.21 | 2.42 / 3.48 | 2.12 / 3.28 |
+| warm, four, latencies x 0.42 | 1.18 / 1.77 | 1.59 / 2.42 | 1.30 / 2.21 | 1.43 / 2.03 |
+
+With proofs also served one after another (`-Ddc.proof.pullSequential=true`) the stream variant
+reaches 1.78 / 2.65 s against Waggle's 1.75 / 2.45 s: the medians are level, the rest is what
+opening and closing a stream per message costs on the wire (1.25 against 1.17 times one copy in
+UDP bytes, about 34,000 packets under 80 bytes per host against 16,000). So of the 0.64 s the
+stream variant lost at the median, about two thirds was negotiation round trips and the rest
+answers interleaving on separate streams. Kamil's runs pay the round trips too: with `V1Lazy`
+his announce and pull would be faster still.
+
 ### Latency explains the rest
 
 Our six-continent model has a mean one-way latency between peers of 146 ms (round trip about
@@ -358,7 +384,7 @@ per hop; this is also why our gossip looked relatively better against it under t
 first run's Waggle and `warmup` for a cold network; `-Ddc.proof.d=4 -Ddc.proof.dLow=3 -Ddc.proof.dHigh=6` for mesh 4 and
 `-Ddc.proof.superProducers=1.0` for supernode producers only, `-Ddc.proof.mode=pull` for announce and pull
 (`-Ddc.proof.pullTransport=streams -Dlibp2p.quic.initialMaxStreams=256` for a stream per request),
-`-Ddc.latencyScale=0.42` for leansim's latencies,
+`-Ddc.latencyScale=0.42` for leansim's latencies, `-Dlibp2p.multistream.lazy=true` for 0-RTT negotiation,
 `-Dlibp2p.p2pservice.ignoreWritability=true` for gossip that writes every forward at once. The other switches are in the runner's KDoc.
 A 1,000-host run takes 1-13 minutes on the Mac Studio, the first run's Waggle up to 26, and peaks
 near 320 GB.
