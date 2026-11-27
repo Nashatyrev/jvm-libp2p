@@ -53,7 +53,7 @@ import kotlin.time.Duration.Companion.seconds
  * ./gradlew :examples:dc:simulation --tests "*DcProofPropagationRunnerTest*" -Ddc.proof.mode=waggle -Ddc.proof.copies=4
  * ```
  *
- * Switches (all `-Ddc.proof.*`): `mode` (gossip | waggle | pull, announce and pull of whole proofs; `pullTransport` waggle | streams), `nodes` (3713), `superFraction` (0.181),
+ * Switches (all `-Ddc.proof.*`): `mode` (gossip | waggle | pull, announce and pull of whole proofs; `pullTransport` waggle | streams, `pullSequential` false), `nodes` (3713), `superFraction` (0.181),
  * `peers` (34), `committees` (16), `copies` (4), `proofBytes` (200000), `releaseMs` (1000, into
  * the slot), `d`/`dLow`/`dHigh` (8/4/12, the report's mesh-8 setting), `heartbeatMs` (700),
  * `headerCheckMs` (0), `pushPeers` (2), `announceMs` (50), `requestTimeoutMs` (500, plus 16 us per chunk
@@ -219,6 +219,7 @@ class DcProofPropagationRunnerTest {
                 },
                 completeAt = runConfig.completeAt,
                 transport = DcPullTransport.valueOf((prop("pullTransport") ?: "waggle").uppercase()),
+                sequentialServing = prop("pullSequential")?.toBoolean() ?: false,
                 seed = seed,
                 measureFrom = measuredFrom
             )

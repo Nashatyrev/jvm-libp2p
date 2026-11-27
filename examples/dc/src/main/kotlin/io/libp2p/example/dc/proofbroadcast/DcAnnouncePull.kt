@@ -14,6 +14,7 @@ import io.libp2p.quicsim.program.NodeProgram
 import io.libp2p.quicsim.sim.NetworkContext
 import io.libp2p.quicsim.sim.SimContext
 import io.libp2p.quicsim.sim.SimNodeId
+import io.libp2p.transport.quic.QuicStream
 import io.libp2p.waggle.Waggle
 import io.libp2p.waggle.WaggleConfig
 import io.libp2p.waggle.WaggleMessage
@@ -71,7 +72,9 @@ enum class DcPullTransport {
  *   ([requestTimeout], 10 s as in leansim) or the peer leaves;
  * - a host serves every fetch it gets, without limit.
  *
- * [transport] picks how the messages travel; see [DcPullTransport].
+ * [transport] picks how the messages travel; see [DcPullTransport]. With
+ * [DcPullTransport.STREAMS], [sequentialServing] makes quiche send the proofs a host serves on one
+ * connection one after another (non-incremental stream priority) rather than in turns.
  *
  * What a node did is kept in thread-safe arrays, counting only what happened from
  * [measureFrom] on, so that warm-up rounds are left out.
@@ -81,6 +84,7 @@ class DcAnnouncePull(
     val proofs: List<DcPullProof>,
     private val completeAt: Duration,
     private val transport: DcPullTransport = DcPullTransport.WAGGLE,
+    private val sequentialServing: Boolean = false,
     private val requestTimeout: Duration = 10.seconds,
     private val seed: Long = 1,
     private val measureFrom: Duration = ZERO
@@ -110,7 +114,7 @@ class DcAnnouncePull(
         "announced to every peer and pulled from one announcer at a time (fetch timeout $requestTimeout), " +
         when (transport) {
             DcPullTransport.WAGGLE -> "over Waggle topics"
-            DcPullTransport.STREAMS -> "one libp2p stream per request"
+            DcPullTransport.STREAMS -> "one libp2p stream per request" + if (sequentialServing) ", proofs served one after another" else ""
         }
 
     private class Pull {
@@ -407,7 +411,10 @@ class DcAnnouncePull(
                             count(bytesSent, CONTROL_BYTES)
                             frame(ACK, proof)
                         }
-                        FETCH -> onFetch(proof)?.let { frame(PROOF, proof, it) } ?: frame(MISSING, proof)
+                        FETCH -> onFetch(proof)?.let {
+                            if (sequentialServing) (stream as? QuicStream)?.setPriority(DEFAULT_URGENCY, incremental = false)
+                            frame(PROOF, proof, it)
+                        } ?: frame(MISSING, proof)
                         else -> return@guarded
                     }
                     // the requester closes the stream once it has read the answer
@@ -447,6 +454,9 @@ class DcAnnouncePull(
         private const val MISSING: Byte = 3
         private const val PROOF: Byte = 4
         private const val ACK: Byte = 5
+
+        /** RFC 9218's default urgency. */
+        private const val DEFAULT_URGENCY = 3
 
         private fun idOf(proof: Int): ByteArray = ByteBuffer.allocate(4).putInt(proof).array()
     }
