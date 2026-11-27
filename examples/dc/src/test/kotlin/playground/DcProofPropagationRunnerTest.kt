@@ -6,6 +6,7 @@ import io.libp2p.example.dc.Bandwidths.mbitPerSecond
 import io.libp2p.example.dc.DcDatagramSizes
 import io.libp2p.example.dc.DcLink
 import io.libp2p.example.dc.DcLeansimCountries
+import io.libp2p.example.dc.DcNetwork
 import io.libp2p.example.dc.DcNetworkBuilder
 import io.libp2p.example.dc.DcRunConfig
 import io.libp2p.example.dc.DcScenario
@@ -122,10 +123,12 @@ class DcProofPropagationRunnerTest {
             .build()
         val latencyModel = prop("latency") ?: "world"
         require(latencyModel == "world" || latencyModel == "leansim") { "latency must be world or leansim, got $latencyModel" }
+        // regions only shape the topology, built by now: one region type for the rest of the run
+        @Suppress("UNCHECKED_CAST")
         val network = if (latencyModel == "leansim") {
-            build(DcNetworkBuilder.leansimCountries(randomSeed = seed), DcLeansimCountries.WEIGHTS)
+            build(DcNetworkBuilder.leansimCountries(randomSeed = seed), DcLeansimCountries.WEIGHTS) as DcNetwork<Any>
         } else {
-            build(DcNetworkBuilder.world(randomSeed = seed), null)
+            build(DcNetworkBuilder.world(randomSeed = seed), null) as DcNetwork<Any>
         }
         val graph = network.peerGraph(minPeersPerSubnet = 1, randomSeed = seed)
 
