@@ -371,6 +371,69 @@ At his latencies our implementation of his protocol lands within 0.15 s of him a
 his. Latency mattered more for announce and pull than for gossip because it pays more round trips
 per hop; this is also why our gossip looked relatively better against it under the default model.
 
+## On leansim's latencies by country
+
+`-Ddc.proof.latency=leansim` replaces the six continents with leansim's 16 countries, hosts placed
+by its weights ([DcLeansimCountries](examples/dc/src/main/kotlin/io/libp2p/example/dc/DcLeansimCountries.kt)).
+The topology stays ours (one router per region). A country pair's latency is what leansim's Shadow
+setup gives on average: its report runs link every host to ~50 random others with the country
+table's latency and route over the shortest path, so latencies are those of paths, not of the
+table. Measured with leansim's own code on two 3,713-host graphs
+([leansim-country-latency.py](docs/waggle-proof-propagation/leansim-country-latency.py)): 70 ms
+one way on average (the table alone 60 ms; our six continents 146 ms); within a country more
+than the table, as two hosts of one country are rarely linked directly (United States 53 ms
+against 23 ms).
+
+Four proofs per committee, 1,000 hosts, seed 42, warm unless marked:
+
+| | ours | Kamil, 3,713 hosts |
+|---|---|---|
+| gossip, mesh 8 | 1.33 / 2.30 (4.1x) | 1.67 / 3.17 (6.7x) |
+| gossip, mesh 8, cold | 1.78 / 2.85 | 2.31 / 3.73 |
+| gossip, mesh 4 | 1.73 / 2.83 | 1.77 / 3.14 |
+| pieces on Waggle (tuned) | 2.17 / 2.70 | 2.43 / 2.87 |
+| announce and pull, Waggle topics | 1.30 / 1.87 | |
+| announce and pull, stream per request | 1.95 / 2.89 (seed 43: 1.98 / 2.80) | 1.43 / 2.03 |
+| same, cold | 2.10 / 3.16 | 2.12 / 3.28 |
+| same, 0-RTT negotiation | 1.44 / 2.30 | |
+
+On his latencies our numbers sit at or below his, the network being a quarter of his size,
+except his own protocol warm: cold it matches him, warm it gains 0.15 s where his gains 0.7 s.
+His warm-up rounds reuse the producers (`--rounds`); ours draw new ones, but reusing them
+(`-Ddc.proof.sameProducers=true`) changes little (1.86 / 2.86 s).
+
+### Kamil's gossip at 1,000 hosts, in Shadow
+
+His code (`subnet-proof-campaign.py --modes gossipsub --rounds 2`, leansim at 80b5dbb plus
+[a patch](docs/waggle-proof-propagation/leansim-diag.patch) for counters and these network
+options) on a synthetic network shaped like the report's: 1,008 hosts, 183 supernodes at
+1000/1000 Mbit/s, the rest 50 up / 100 down, 33.6 connections per host, countries by his weights,
+a degree-50 Shadow graph, mesh 4/8/12, heartbeat 300 ms, IDONTWANT above 1,000 bytes, 85% of
+producers supernodes. One run, 42 minutes of Shadow on the Mac Studio. Four proofs per committee,
+p50 / p95 / p99 / last:
+
+| | all | supernodes | regular | copies |
+|---|---|---|---|---|
+| Kamil's code, 1,008 hosts, warm | 1.51 / 4.25 / 6.38 / 7.44 | 0.84 / 3.44 | 1.60 / 4.32 | 6.1 |
+| Kamil's code, 1,008 hosts, cold | 2.29 / 3.96 / 5.75 / 7.49 | 1.73 / 3.27 | 2.46 / 4.10 | 7.1 |
+| Kamil's report, 3,713 hosts, warm | 1.67 / 3.17 | | | 6.7 |
+| ours, his latencies and gossip settings, warm | 1.33 / 2.15 / 2.65 / 3.21 | 0.78 / 1.49 | 1.42 / 2.25 | 3.8 |
+| same, every forward written at once | 1.53 / 2.60 / 2.96 / 4.62 | 0.88 / 1.60 | 1.66 / 2.63 | 6.8 |
+
+"Copies" are bytes written to QUIC streams (ours: app bytes) over one copy. Ours with his gossip
+settings: heartbeat 300 ms, IHAVE to 6, IDONTWANT above 1,000 bytes, the warm-up with the same
+producers.
+
+At the median the two implementations agree once ours, like rust-libp2p, hands every forward to
+the transport at once: 1.53 against 1.51 s, 6.8 against 6.1 copies. The tails do not: his p95 is
+4.25 s against our 2.60, his p99 6.4 against 3.0, and even supernodes wait up to 3.4 s at p95 in
+his run against 1.6 s in ours. In his runs each host has, by the end of the 8 s after the release,
+received only half the copies its peers wrote (3.5 duplicates per proof against 7.4 written): the
+rest is still queued in quinn's buffers behind 50 Mbit/s uplinks, and so, it seems, are some
+first copies. Five of his 1,008 hosts were not ready 8 s after the release. His 1,000-host tail is
+longer than his 3,713-host one (3.17 s), which uses his node map rather than this synthetic network;
+we have one seed.
+
 ## Reproduce
 
 ```
@@ -384,7 +447,7 @@ per hop; this is also why our gossip looked relatively better against it under t
 first run's Waggle and `warmup` for a cold network; `-Ddc.proof.d=4 -Ddc.proof.dLow=3 -Ddc.proof.dHigh=6` for mesh 4 and
 `-Ddc.proof.superProducers=1.0` for supernode producers only, `-Ddc.proof.mode=pull` for announce and pull
 (`-Ddc.proof.pullTransport=streams -Dlibp2p.quic.initialMaxStreams=256` for a stream per request),
-`-Ddc.latencyScale=0.42` for leansim's latencies, `-Dlibp2p.multistream.lazy=true` for 0-RTT negotiation,
+`-Ddc.latencyScale=0.42` or `-Ddc.proof.latency=leansim` for leansim's latencies, `-Dlibp2p.multistream.lazy=true` for 0-RTT negotiation,
 `-Dlibp2p.p2pservice.ignoreWritability=true` for gossip that writes every forward at once. The other switches are in the runner's KDoc.
 A 1,000-host run takes 1-13 minutes on the Mac Studio, the first run's Waggle up to 26, and peaks
 near 320 GB.

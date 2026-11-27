@@ -1,7 +1,7 @@
 From 5598f1b01d30c4dd6948f3080b0d9963fd58667b Mon Sep 17 00:00:00 2001
 From: Anton <anton@Alexs-Mac-Studio.local>
 Date: Fri, 27 Nov 2026 14:00:42 +0400
-Subject: [PATCH] diag: gossip counters, matched synthetic network options
+Subject: [PATCH 1/2] diag: gossip counters, matched synthetic network options
 
 ---
  patch/libp2p-gossipsub/src/behaviour.rs |  9 +++++++++
@@ -163,6 +163,39 @@ index 6636d90..d194235 100644
      let pending = match (&run.waggle, &run.seacast) {
          (Some(waggle), _) => waggle.pending(),
          (None, Some(seacast)) => seacast.pending(),
+-- 
+2.50.1 (Apple Git-155)
+
+
+From df8cd5eeb288504383feaa14d7465299a842f286 Mon Sep 17 00:00:00 2001
+From: Anton <anton@Alexs-Mac-Studio.local>
+Date: Fri, 27 Nov 2026 17:04:10 +0400
+Subject: [PATCH 2/2] diag: topology degree for the synthetic network
+
+---
+ scripts/subnet-proof-campaign.py | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/scripts/subnet-proof-campaign.py b/scripts/subnet-proof-campaign.py
+index 22950b0..1756ea0 100644
+--- a/scripts/subnet-proof-campaign.py
++++ b/scripts/subnet-proof-campaign.py
+@@ -54,6 +54,7 @@ def make_network_case(args, seed, copies):
+         "gossipsub_mesh_n": 8, "gossipsub_mesh_n_low": 4, "gossipsub_mesh_n_high": 12,
+         "gossipsub_mesh_outbound_min": 2, "gossipsub_heartbeat_interval_ms": 300,
+         "gossipsub_idontwant_threshold_bytes": args.idontwant_bytes,
++        "topology_degree": args.topology_degree,
+         "network_defaults": {"uplink_mbps": args.regular_up, "downlink_mbps": args.regular_down, "latency_ms": 50},
+         "supernode_fraction": args.supernode_fraction,
+     })
+@@ -282,6 +283,7 @@ def build_parser():
+     parser.add_argument("--gossip-mesh", nargs=3, type=int, metavar=("LOW", "TARGET", "HIGH"),
+                         help="Override runtime GossipSub mesh degrees without changing seed connections")
+     parser.add_argument("--dials", type=int, default=12)
++    parser.add_argument("--topology-degree", type=int, default=0, help="Shadow graph degree (synthetic network); 0 = full mesh")
+     parser.add_argument("--regular-up", type=int, default=25)
+     parser.add_argument("--regular-down", type=int, default=50)
+     parser.add_argument("--supernode-fraction", type=float, default=0.05)
 -- 
 2.50.1 (Apple Git-155)
 
