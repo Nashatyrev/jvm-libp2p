@@ -184,6 +184,19 @@ class DcNetworkBuilder<R>(
         private fun GossipParams.withDcDefaults(): GossipParams =
             if (maxPublishedMessages != null) this else copy(maxPublishedMessages = DEFAULT_MAX_PUBLISHED_MESSAGES)
 
+        /**
+         * Every latency of [this] times [scale]; `-Ddc.latencyScale` applies it to [world], e.g. 0.42 to
+         * bring the six-continent model's 146 ms mean one-way peer latency to leansim's 61 ms.
+         */
+        private fun <R> RegionalNetworkDescriptor<R>.scaledBy(scale: Double): RegionalNetworkDescriptor<R> {
+            if (scale == 1.0) return this
+            val base = this
+            return copy(
+                routerLatency = { from, to -> base.routerLatency(from, to) * scale },
+                accessLatency = { base.accessLatency(it) * scale }
+            )
+        }
+
         /** Builder over the simulator's six-continent world model. */
         fun world(
             maxQueueWaitTime: Duration = UdpSimNetworkDefaults.MAX_QUEUE_WAIT_TIME,
@@ -192,7 +205,7 @@ class DcNetworkBuilder<R>(
             subnetCounts: Map<DcSlotMessageType, Int> = emptyMap()
         ): DcNetworkBuilder<ContinentRegion> =
             DcNetworkBuilder(
-                RegionalNetworkDescriptor.WORLD_DESCRIPTOR_1,
+                RegionalNetworkDescriptor.WORLD_DESCRIPTOR_1.scaledBy(System.getProperty("dc.latencyScale")?.toDouble() ?: 1.0),
                 maxQueueWaitTime,
                 randomSeed,
                 subnetCount,
