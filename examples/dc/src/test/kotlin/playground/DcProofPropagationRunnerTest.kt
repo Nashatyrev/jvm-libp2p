@@ -62,7 +62,7 @@ import kotlin.time.Duration.Companion.seconds
  * byte), `alignAnnounce` (false), `queueLimit` (5000 messages per connection), `warmup` (0 rounds of
  * the same load before the measured one), `roundMs` (12000, between rounds),
  * `superProducers` (0.85, the share of producers that are supernodes), `latency` (world | leansim, see
- * [DcLeansimCountries]), `idontwantBytes` (16384, the
+ * [DcLeansimCountries]), `sameProducers` (false: warm-up rounds have producers of their own), `idontwantBytes` (16384, the
  * IDONTWANT size threshold; 0 sends it for every message, a huge value never), `dLazy` (D) and
  * `gossipFactor` (0.25), the heartbeat IHAVE fan-out (0 and 0 send no IHAVE), `seed` (42),
  * `out` (CSV of per-host ready times).
@@ -140,8 +140,10 @@ class DcProofPropagationRunnerTest {
         val proofCount = committees * copies
         val fromSupers = minOf(supers.size, Math.round(proofCount * (prop("superProducers")?.toDouble() ?: 0.85)).toInt())
         val producers = (supers.take(fromSupers) + regular.take(proofCount - fromSupers)).shuffled(random)
+        // Warm-up rounds draw producers of their own, unless sameProducers (as leansim's --rounds)
+        val sameProducers = prop("sameProducers")?.toBoolean() ?: false
         val producersOf: (Int) -> List<Int> = { round ->
-            if (round == warmup) {
+            if (round == warmup || sameProducers) {
                 producers
             } else {
                 val r = Random(seed * 31 + round)
