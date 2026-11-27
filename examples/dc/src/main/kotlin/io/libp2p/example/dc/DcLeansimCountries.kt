@@ -18,7 +18,7 @@ import kotlin.time.Duration.Companion.microseconds
  *
  * Our topology joins hosts through one router per region, so a host's access latency is half
  * its country's own latency and a router link the rest; the two pairs for which that comes out
- * below zero (by at most 1.25 ms) get none.
+ * below zero (by at most 1.25 ms) get 0.1 ms.
  */
 object DcLeansimCountries {
     val COUNTRIES: List<String> = listOf(
@@ -83,7 +83,10 @@ object DcLeansimCountries {
     private fun ms(country: String, other: String) =
         ONE_WAY_MS[COUNTRIES.indexOf(country)][COUNTRIES.indexOf(other)]
 
-    private fun latency(ms: Double) = (ms * 1000).toLong().coerceAtLeast(0).microseconds
+    /** A link's least latency: the two pairs whose router link would come out below zero get this. */
+    private const val MIN_LATENCY_MICROS = 100L
+
+    private fun latency(ms: Double) = (ms * 1000).toLong().coerceAtLeast(MIN_LATENCY_MICROS).microseconds
 
     val DESCRIPTOR: RegionalNetworkDescriptor<String> = RegionalNetworkDescriptor(
         regions = COUNTRIES,
