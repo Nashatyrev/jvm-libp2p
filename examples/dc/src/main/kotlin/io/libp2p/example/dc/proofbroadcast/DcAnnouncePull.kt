@@ -410,8 +410,8 @@ class DcAnnouncePull(
                         FETCH -> onFetch(proof)?.let { frame(PROOF, proof, it) } ?: frame(MISSING, proof)
                         else -> return@guarded
                     }
+                    // the requester closes the stream once it has read the answer
                     stream.writeAndFlush(answer)
-                    stream.closeWrite()
                 }
             }
 
