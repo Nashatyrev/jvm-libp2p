@@ -317,6 +317,16 @@ nothing. What a stream per request costs is round trips: a host's announcement r
 1.5 round trips after it got the proof rather than half of one, and a fetch waits 2 round trips
 for its first byte rather than 1. That is 2 more round trips per hop, and Kamil pays them too.
 
+Neither side has 0-RTT negotiation. Kamil's build (libp2p-swarm 0.45.1, multistream-select
+0.13.0) negotiates every outbound stream with multistream-select `V1`, the default: the dialer
+sends the header and its protocol in one go and waits for the echo before writing the request.
+rust-libp2p's 0-RTT variant, `V1Lazy`, is opt-in (`with_substream_upgrade_protocol_override`), and
+leansim does not opt in. jvm-libp2p does the same as `V1`, measured per request at 200 hosts, one
+proof per committee, cold (mean round trip about 290 ms): opening a stream until the request can
+be written takes 50 / 295 / 545 ms (p10 / p50 / p90), exactly what a tiny acknowledgement takes
+afterwards (50 / 295 / 495 ms). A `V1Lazy`-style negotiation would remove the 2 extra round trips
+per hop, which is what keeps Waggle's long-lived streams ahead.
+
 ### Latency explains the rest
 
 Our six-continent model has a mean one-way latency between peers of 146 ms (round trip about
