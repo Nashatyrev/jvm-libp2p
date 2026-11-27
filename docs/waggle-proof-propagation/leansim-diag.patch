@@ -1,0 +1,168 @@
+From 5598f1b01d30c4dd6948f3080b0d9963fd58667b Mon Sep 17 00:00:00 2001
+From: Anton <anton@Alexs-Mac-Studio.local>
+Date: Fri, 27 Nov 2026 14:00:42 +0400
+Subject: [PATCH] diag: gossip counters, matched synthetic network options
+
+---
+ patch/libp2p-gossipsub/src/behaviour.rs |  9 +++++++++
+ scripts/subnet-proof-campaign.py        | 25 +++++++++++++++++++++++--
+ src/node/subnet_proof_run.rs            | 17 ++++++++++++-----
+ 3 files changed, 44 insertions(+), 7 deletions(-)
+
+diff --git a/patch/libp2p-gossipsub/src/behaviour.rs b/patch/libp2p-gossipsub/src/behaviour.rs
+index a15f43c..df11a50 100644
+--- a/patch/libp2p-gossipsub/src/behaviour.rs
++++ b/patch/libp2p-gossipsub/src/behaviour.rs
+@@ -98,6 +98,12 @@ pub struct ControlStats {
+     /// Copies of this node's publications sent on topics it is not subscribed to
+     /// (fanout and explicit peers): they enter a topic's mesh from outside it.
+     pub fanout_publishes_sent: u64,
++    /// Mesh forwards handed to the handler (diag).
++    pub forwards_sent: u64,
++    /// Messages sent in answer to IWANT (diag).
++    pub iwant_served: u64,
++    /// Messages received that were already held (diag).
++    pub duplicates_received: u64,
+ }
+ 
+ /// Determines if published messages should be signed or not.
+@@ -1553,6 +1559,7 @@ where
+                     );
+                 } else {
+                     tracing::debug!(peer=%peer_id, "IWANT: Sending cached messages to peer");
++                    self.control_stats.iwant_served += 1;
+                     self.send_message(*peer_id, RpcOut::Forward(msg));
+                 }
+             }
+@@ -1966,6 +1973,7 @@ where
+ 
+         if !self.duplicate_cache.insert(msg_id.clone()) {
+             self.control_stats.iwant_responses_duplicate += u64::from(iwant_response);
++            self.control_stats.duplicates_received += 1;
+             tracing::debug!(message=%msg_id, "Message already received, ignoring");
+             if let Some((peer_score, ..)) = &mut self.peer_score {
+                 peer_score.duplicated_message(propagation_source, &msg_id, &message.topic);
+@@ -3042,6 +3050,7 @@ where
+     /// Like [`Self::send_message`] for a forward, which the handler keeps droppable
+     /// until it is written, in case the peer sends IDONTWANT.
+     fn send_forward(&mut self, peer_id: PeerId, id: MessageId, rpc: RpcOut) {
++        self.control_stats.forwards_sent += 1;
+         if let Some(m) = self.metrics.as_mut() {
+             if let RpcOut::Forward(ref message) = rpc {
+                 m.msg_sent(&message.topic, message.raw_protobuf_len());
+diff --git a/scripts/subnet-proof-campaign.py b/scripts/subnet-proof-campaign.py
+index 32d2d08..22950b0 100644
+--- a/scripts/subnet-proof-campaign.py
++++ b/scripts/subnet-proof-campaign.py
+@@ -36,6 +36,11 @@ def make_case(args, seed, copies):
+         # Apply after assigning peers: mixed placement uses the original mesh
+         # target when choosing subnet seed connections.
+         exp.update(gossipsub_mesh_n_low=low, gossipsub_mesh_n=target, gossipsub_mesh_n_high=high)
++    exp = case[0]
++    if getattr(args, "heartbeat_ms", None):
++        exp.update(gossipsub_heartbeat_interval_ms=args.heartbeat_ms)
++    if getattr(args, "no_ihave", False):
++        exp.update(gossipsub_gossip=False)
+     return case
+ 
+ 
+@@ -49,7 +54,8 @@ def make_network_case(args, seed, copies):
+         "gossipsub_mesh_n": 8, "gossipsub_mesh_n_low": 4, "gossipsub_mesh_n_high": 12,
+         "gossipsub_mesh_outbound_min": 2, "gossipsub_heartbeat_interval_ms": 300,
+         "gossipsub_idontwant_threshold_bytes": args.idontwant_bytes,
+-        "network_defaults": {"uplink_mbps": 25, "downlink_mbps": 50, "latency_ms": 50},
++        "network_defaults": {"uplink_mbps": args.regular_up, "downlink_mbps": args.regular_down, "latency_ms": 50},
++        "supernode_fraction": args.supernode_fraction,
+     })
+     SHADOW["validate_experiment"](exp)
+     nodes = SHADOW["assign_nodes"](exp)
+@@ -71,8 +77,17 @@ def make_network_case(args, seed, copies):
+     for node in nodes:
+         i = node["node_id"]
+         node.update(country=countries[i], seed_addrs=[nodes[j]["listen_addr"] for j in out[i]],
+-                    uplink_mbps=1000 if i in supernodes else 25, downlink_mbps=1000 if i in supernodes else 50)
++                    uplink_mbps=1000 if i in supernodes else args.regular_up, downlink_mbps=1000 if i in supernodes else args.regular_down)
+     # Spread producers across link speeds by drawing from each synthetic committee.
++    if args.super_producers is not None:
++        # jvm-libp2p comparison: a share of the producers are supernodes, the rest regular hosts.
++        total = args.subnets * copies
++        supers = sorted(supernodes)
++        regular = sorted(set(range(len(nodes))) - supernodes)
++        picked = rng.sample(supers, round(total * args.super_producers)) + rng.sample(regular, total - round(total * args.super_producers))
++        rng.shuffle(picked)
++        producers = [{"subnet": k % args.subnets, "producer": node} for k, node in enumerate(picked)]
++        return exp, nodes, latency, producers, sorted(edges)
+     count = len(nodes) // args.subnets
+     producers = [{"subnet": subnet, "producer": node} for subnet in range(args.subnets)
+                  for node in sorted(rng.sample(range(subnet * count, (subnet + 1) * count), copies))]
+@@ -267,6 +282,12 @@ def build_parser():
+     parser.add_argument("--gossip-mesh", nargs=3, type=int, metavar=("LOW", "TARGET", "HIGH"),
+                         help="Override runtime GossipSub mesh degrees without changing seed connections")
+     parser.add_argument("--dials", type=int, default=12)
++    parser.add_argument("--regular-up", type=int, default=25)
++    parser.add_argument("--regular-down", type=int, default=50)
++    parser.add_argument("--supernode-fraction", type=float, default=0.05)
++    parser.add_argument("--super-producers", type=float, help="Share of producers drawn from supernodes (synthetic network)")
++    parser.add_argument("--heartbeat-ms", type=int, help="Override the GossipSub heartbeat")
++    parser.add_argument("--no-ihave", action="store_true", help="No heartbeat IHAVE gossip")
+     parser.add_argument("--proof-bytes", type=int, default=200_000)
+     parser.add_argument("--chunks", type=int, default=16)
+     parser.add_argument("--release-ms", type=int, default=5000)
+diff --git a/src/node/subnet_proof_run.rs b/src/node/subnet_proof_run.rs
+index 6636d90..d194235 100644
+--- a/src/node/subnet_proof_run.rs
++++ b/src/node/subnet_proof_run.rs
+@@ -113,8 +113,15 @@ fn release_schedule(settings: &Settings, node_id: u32) -> BTreeSet<(u64, ProofKe
+ 
+ /// Bytes written and chunk counters so far; a round's traffic is the difference
+ /// between two of these.
+-fn counters(run: &Run<'_>) -> Result<serde_json::Value> {
++fn counters(run: &Run<'_>, swarm: &ProofSwarm) -> Result<serde_json::Value> {
+     let bytes = zero_copy_write::stats();
++    let c = swarm.behaviour().gossip.control_stats();
++    let gossip = serde_json::json!({"ihave_ids_sent": c.ihave_ids_sent, "iwant_ids_sent": c.iwant_ids_sent,
++        "idontwant_ids_sent": c.idontwant_ids_sent, "idontwant_ids_received": c.idontwant_ids_received,
++        "forwards_suppressed": c.forwards_suppressed, "queued_forwards_dropped": c.queued_forwards_dropped,
++        "iwant_responses_received": c.iwant_responses_received, "iwant_responses_duplicate": c.iwant_responses_duplicate,
++        "forwards_sent": c.forwards_sent, "iwant_served": c.iwant_served, "duplicates_received": c.duplicates_received,
++        "fanout_publishes_sent": c.fanout_publishes_sent, "mesh": swarm.behaviour().gossip.mesh_peers(&run.topic.hash()).count()});
+     let mut signatures = run.waggle.as_ref().map_or([0; 2], ProofWaggle::signatures);
+     let mut seacast_stats = serde_json::Value::Null;
+     if let Some(seacast) = &run.seacast {
+@@ -128,13 +135,13 @@ fn counters(run: &Run<'_>) -> Result<serde_json::Value> {
+     }
+     Ok(
+         serde_json::json!({"bytes": bytes.shared_bytes + bytes.copied_bytes,
+-        "chunks_unsigned": signatures[0], "chunks_signed": signatures[1], "seacast": seacast_stats}),
++        "chunks_unsigned": signatures[0], "chunks_signed": signatures[1], "seacast": seacast_stats, "gossip": gossip}),
+     )
+ }
+ 
+ /// `after - before` for counters; gauges (mesh sizes) keep their `after` value.
+ fn difference(after: &serde_json::Value, before: &serde_json::Value) -> serde_json::Value {
+-    const GAUGES: [&str; 3] = ["max_mesh", "min_mesh_at_release", "mesh_at_end"];
++    const GAUGES: [&str; 4] = ["max_mesh", "min_mesh_at_release", "mesh_at_end", "mesh"];
+     match (after, before) {
+         (serde_json::Value::Object(a), serde_json::Value::Object(b)) => a
+             .iter()
+@@ -556,7 +563,7 @@ async fn run_async(cfg: &NodeConfig, settings: &Settings) -> Result<()> {
+             _ = sleep_until(start + Duration::from_millis(due)) => {
+                 if marks.front() == Some(&due) {
+                     marks.pop_front();
+-                    snapshots.push(counters(&run)?);
++                    snapshots.push(counters(&run, &swarm)?);
+                 }
+                 if due == timeout { break; }
+                 while releases.first().is_some_and(|k| k.0 == due) {
+@@ -642,7 +649,7 @@ async fn run_async(cfg: &NodeConfig, settings: &Settings) -> Result<()> {
+         snapshots.len() == settings.rounds as usize,
+         "measurement never started"
+     );
+-    snapshots.push(counters(&run)?);
++    snapshots.push(counters(&run, &swarm)?);
+     let pending = match (&run.waggle, &run.seacast) {
+         (Some(waggle), _) => waggle.pending(),
+         (None, Some(seacast)) => seacast.pending(),
+-- 
+2.50.1 (Apple Git-155)
+

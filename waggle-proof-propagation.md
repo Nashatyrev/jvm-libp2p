@@ -28,6 +28,12 @@ application-driven Waggle topic. The runner is `DcProofPropagationRunnerTest`.
   committee), Waggle has the tighter tail with one or two proofs per committee, and it sends a
   third of the bytes. Kamil has
   Waggle ahead at every load; whether his gossip is as warm as ours is the open question.
+- **Announce and pull** of whole proofs, which leads Kamil's updated report, runs on our Waggle at
+  1.75 / 2.45 s warm with four proofs per committee and one copy per host: the best p95 we have.
+- **Gossip duplicates**: Kamil's gossip sends ~7 copies at every load, ours 4-6. Running his code
+  on our network shape shows why: rust-libp2p hands every forward to quinn at once, so IDONTWANT
+  never cancels one, while ours waits for the QUIC stream to be writable and drops queued forwards
+  when IDONTWANT comes. Without that wait ours sends his 7.
 
 ## Setup
 
@@ -201,12 +207,83 @@ One proof per committee, cold, mesh 8, seed 42; app bytes as multiples of one co
 
 Without IDONTWANT we would send 9.6 copies, more than Kamil, so "off" does not fit. Pulls after
 IHAVE cost us about 1.9 copies; his 300 ms heartbeat adds a few tenths of a copy to that. Neither
-explains why his count stays at 7.2 as the load grows while ours falls. Ours falls because a host
-that is still downloading a proof hears IDONTWANT from the neighbours that already hold it, and
-under load downloads take longer. His count acts as if IDONTWANT often came too late. One candidate,
-not tested: his patched gossipsub handler takes the next frame off the end of its send queue
-(`send_queue.pop()` on a SmallVec, so last in, first out), which can put an IDONTWANT behind a
-200 kB forward to the same peer.
+explains why his count stays at 7.2 as the load grows while ours falls.
+
+### The cause: our gossip waits for the transport, his does not
+
+To find out, we ran Kamil's own code (leansim branch `feature/seacast-proofs`, commit 80b5dbb,
+Shadow 3.3 in Docker on the Mac Studio) on a network matched to ours: 400 hosts, 18.1%
+supernodes at 1000/1000 Mbit/s, the rest at 50 up / 100 down, about 34 connections each, 85% of
+producers supernodes, cold. Both sides got the same counters, per host and proof: mesh forwards
+queued, forwards skipped because the peer had sent IDONTWANT, forwards already queued and dropped
+when IDONTWANT came, and IWANT answers. The leansim side is
+[leansim-diag.patch](docs/waggle-proof-propagation/leansim-diag.patch), summed by
+[leansim-gossipstats.py](docs/waggle-proof-propagation/leansim-gossipstats.py).
+
+| 400 hosts, cold | copies | forwards | skipped (IDONTWANT) | dropped from queue | IWANT answers |
+|---|---|---|---|---|---|
+| Kamil, one proof per committee | 7.2 | 5.9 | 0.00 | 0.00 | 1.3 |
+| Kamil, four | 7.1 | 5.9 | 0.00 | 0.01 | 1.2 |
+| ours with his heartbeat and IHAVE fan-out, one | 6.0 | 6.7 | 1.3 | 2.5 | 2.3 |
+| ours, four | 3.9 | 6.3 | 1.6 | 4.2 | 1.8 |
+| ours writing every forward at once, one | 7.5 | 7.0 | 1.2 | 1.4 | 2.4 |
+| ours writing every forward at once, four | 6.6 | 7.0 | 0.8 | 2.2 | 1.8 |
+
+In Kamil's runs IDONTWANT never stops anything: his hosts receive one from nearly every mesh peer,
+but always after the forward has left the gossipsub layer. rust-libp2p hands every forward
+straight to quinn, which takes it into a send buffer of up to ~10 MB per connection however full
+the congestion window is; from there IDONTWANT cannot reach it. Our gossip takes the next message
+off its queue only while the stream is writable, and quiche reports a stream writable only while
+the congestion window has room. Behind a busy 50 Mbit/s uplink our forwards wait in gossip's own
+queue, where an IDONTWANT drops them: 2.5 forwards per host and proof with one proof per
+committee, 4.2 with four, and more as the load grows. That is why our count falls with load and his
+does not.
+
+With `-Dlibp2p.p2pservice.ignoreWritability=true` our gossip writes every forward at once, as
+rust-libp2p does, and sends 7.5 and 6.6 copies instead of 6.0 and 3.9: Kamil's 7.2 and 7.1, to
+within the heartbeat and IHAVE details. The back-pressure costs no speed (four proofs per
+committee: 2.10 / 3.63 s with it, 2.17 / 3.41 s without). The last-in, first-out send queue in his
+gossipsub handler plays no part: the queue is always empty, because quinn takes everything.
+
+One more effect of quinn's buffers on his byte counts: "MB written to QUIC streams" includes
+copies still waiting in a send buffer. With four proofs per committee his hosts receive 2.8
+duplicates per proof by the end of a 12 s run while their peers wrote 6.1 more copies than one.
+
+## Announce and pull on Waggle
+
+In Kamil's updated report, measured in the second slot, plain announce and pull of whole proofs
+beats every other strategy: with four proofs per committee 1.43 / 1.48 s at the median and 2.03 /
+2.07 s at p95 (two seeds), at 1.02 copies. His protocol, from `announce_pull` in
+`src/node/subnet_proof_run.rs`:
+
+- a host that holds a proof (its producer at the release, anyone else once it has the whole
+  proof) announces it to every connected peer, and to peers that connect later;
+- a host that lacks it fetches the whole proof from one announcer at a time, the first one first;
+  later announcers wait as fallbacks, tried when a fetch fails or times out (10 s);
+- a host serves every fetch it gets, without limit.
+
+`-Ddc.proof.mode=pull` runs the same protocol on our Waggle
+([DcAnnouncePull](examples/dc/src/main/kotlin/io/libp2p/example/dc/proofbroadcast/DcAnnouncePull.kt)):
+announcements, fetches and "missing" answers on one application-driven topic, proofs on another,
+so that each is its own QUIC stream and an announcement need not wait behind a proof, as his
+request-response streams need not. A host serves the fetches on one connection in order.
+
+1,000 hosts, seed 42 unless marked; app bytes as multiples of one copy:
+
+| proofs / committee | warm p50 / p95 | (x) | cold p50 / p95 | Kamil warm | Kamil cold |
+|---|---|---|---|---|---|
+| 1 | 2.45 / 4.21 | 1.00 | | | 2.99 / 3.84 |
+| 2 | 2.05 / 3.13 | 1.00 | | | 2.45 / 3.33 |
+| 4 | 1.75 / 2.45 | 1.00 | 2.10 / 2.91 | 1.43 / 2.03 | 2.12 / 3.28 |
+| 4, seed 43 | 1.83 / 2.66 | 1.00 | | 1.48 / 2.07 | 2.15 / 3.29 |
+
+Every host fetches each proof exactly once (64 fetches per host with four proofs per committee, a
+failed fetch every 25 hosts, 0.02-0.11 duplicates per host). More producers make it faster, not
+slower: a host needs one proof per committee and takes the first that reaches it. With four
+proofs per committee and both networks warm it beats our gossip at p95 (2.45 against 2.99 s) for
+a quarter of the bytes, and our tuned Waggle by 0.9 s. Cold it matches Kamil; warm it is 0.3-0.4 s
+behind him, as is our gossip behind his at p50. One proof per committee has a long tail: a regular
+producer serves its 34 peers one after another at 50 Mbit/s, 32 ms each.
 
 ## Reproduce
 
@@ -219,6 +296,7 @@ not tested: his patched gossipsub handler takes the next frame off the end of it
 
 `-Ddc.proof.mode=gossip` for the gossip side; leave out `alignAnnounce` and `queueLimit` for the
 first run's Waggle and `warmup` for a cold network; `-Ddc.proof.d=4 -Ddc.proof.dLow=3 -Ddc.proof.dHigh=6` for mesh 4 and
-`-Ddc.proof.superProducers=1.0` for supernode producers only. The other switches are in the runner's KDoc.
+`-Ddc.proof.superProducers=1.0` for supernode producers only, `-Ddc.proof.mode=pull` for announce and pull,
+`-Dlibp2p.p2pservice.ignoreWritability=true` for gossip that writes every forward at once. The other switches are in the runner's KDoc.
 A 1,000-host run takes 1-13 minutes on the Mac Studio, the first run's Waggle up to 26, and peaks
 near 320 GB.
