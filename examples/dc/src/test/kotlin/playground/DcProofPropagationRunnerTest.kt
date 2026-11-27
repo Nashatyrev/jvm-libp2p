@@ -4,8 +4,8 @@ import io.libp2p.etc.types.millis
 import io.libp2p.example.dc.Bandwidths
 import io.libp2p.example.dc.Bandwidths.mbitPerSecond
 import io.libp2p.example.dc.DcDatagramSizes
-import io.libp2p.example.dc.DcLink
 import io.libp2p.example.dc.DcLeansimCountries
+import io.libp2p.example.dc.DcLink
 import io.libp2p.example.dc.DcNetwork
 import io.libp2p.example.dc.DcNetworkBuilder
 import io.libp2p.example.dc.DcRunConfig
@@ -104,6 +104,7 @@ class DcProofPropagationRunnerTest {
             .DLazy(dLazy)
             .gossipFactor(gossipFactor)
             .build()
+
         // Regions: the six-continent world, or leansim's countries placed by its host weights
         fun <R> build(builder: DcNetworkBuilder<R>, weights: Map<R, Double>?) = builder
             .defaults {
