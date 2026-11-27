@@ -18,6 +18,7 @@ import io.libp2p.example.dc.proofbroadcast.DcAnnouncePull
 import io.libp2p.example.dc.proofbroadcast.DcProofAggregate
 import io.libp2p.example.dc.proofbroadcast.DcProofBroadcast
 import io.libp2p.example.dc.proofbroadcast.DcPullProof
+import io.libp2p.pubsub.gossip.GossipForwardStats
 import io.libp2p.pubsub.gossip.GossipParams
 import io.libp2p.quicsim.runner.DatagramTrafficAggregate
 import io.libp2p.waggle.proofbroadcast.ProofBroadcastConfig
@@ -313,6 +314,18 @@ class DcProofPropagationRunnerTest {
             println("udp packets sent/host=%.0f".format(measured().packetsSent.toDouble() / network.nodeCount))
         } else {
             println("gossip (all rounds): publish bytes sent/host=%.2f MB, all gossip bytes sent/host=%.2f MB; measured round: udp packets sent/host=%.0f".format(report.gossipPublishBytesSent / 1e6 / network.nodeCount, report.gossipBytesSent / 1e6 / network.nodeCount, measured().packetsSent.toDouble() / network.nodeCount))
+            // Every round alike: per host and proof, averaged over all rounds
+            val (forwards, suppressed, dropped, iwantServed, duplicates) = GossipForwardStats.snapshot()
+                .map { it.toDouble() / network.nodeCount / ((warmup + 1) * proofCount) }
+            println(
+                "gossip per host per proof (all rounds): forwards %.2f iwant_served %.2f suppressed %.2f dropped %.2f dup_recv %.2f".format(
+                    forwards,
+                    iwantServed,
+                    suppressed,
+                    dropped,
+                    duplicates
+                )
+            )
         }
         // Sent datagrams by size from the release on: ACK-only packets are the smallest, a
         // metadata-only Waggle message fits under 200 B, chunks fill packets

@@ -17,6 +17,7 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.collections.Collection
 import kotlin.collections.List
 import kotlin.collections.MutableMap
@@ -77,6 +78,29 @@ private val logger = LoggerFactory.getLogger(GossipRouter::class.java)
 /**
  * Router implementing this protocol: https://github.com/libp2p/specs/tree/master/pubsub/gossipsub
  */
+/**
+ * Process-wide counters of how messages were forwarded, summed over every router in the process;
+ * meant for simulations, which run many routers in one process.
+ */
+object GossipForwardStats {
+    /** Messages queued for mesh and direct peers on receipt. */
+    val forwards = AtomicLong()
+
+    /** Such forwards skipped because the peer had sent IDONTWANT for the message. */
+    val suppressedByIDontWant = AtomicLong()
+
+    /** Forwards still queued, and dropped, when the peer's IDONTWANT came. */
+    val queuedDropped = AtomicLong()
+
+    /** Messages sent in answer to IWANT. */
+    val iwantServed = AtomicLong()
+
+    /** Messages received that were already seen. */
+    val duplicatesReceived = AtomicLong()
+
+    fun snapshot() = listOf(forwards, suppressedByIDontWant, queuedDropped, iwantServed, duplicatesReceived).map { it.get() }
+}
+
 open class GossipRouter(
     val params: GossipParams,
     val scoreParams: GossipScoreParams,
@@ -354,6 +378,7 @@ open class GossipRouter(
         msg: PubsubMessage,
         validationResult: Optional<ValidationResult>
     ) {
+        GossipForwardStats.duplicatesReceived.incrementAndGet()
         eventBroadcaster.notifySeenMessage(peer.peerId, msg, validationResult)
         notifyAnyMessage(peer, msg)
         if (validationResult.isPresent && validationResult.get() != ValidationResult.Invalid) {
@@ -654,7 +679,10 @@ open class GossipRouter(
         msg.messageIDsList
             .mapNotNull { mCache.getMessageForPeer(peer.peerId, it.toWBytes()) }
             .filter { it.sentCount < params.gossipRetransmission }
-            .forEach { submitPublishMessageNoPromise(peer, it.msg) }
+            .forEach {
+                GossipForwardStats.iwantServed.incrementAndGet()
+                submitPublishMessageNoPromise(peer, it.msg)
+            }
     }
 
     private fun handleIDontWant(msg: Rpc.ControlIDontWant, peer: PeerHandler) {
@@ -670,6 +698,7 @@ open class GossipRouter(
         val messageIds = msg.messageIDsList.map { it.toWBytes() }
         messageIds.associateWithTo(iDontWantCacheEntry.messageIdsAndTimeReceived) { timeReceived }
         pendingRpcParts.getQueueOrNull(peer)?.removePublishes(messageIds.toSet())
+            ?.let { GossipForwardStats.queuedDropped.addAndGet(it.toLong()) }
     }
 
     private fun processPrunePeers(peersList: List<Rpc.PeerInfo>) {
@@ -816,9 +845,15 @@ open class GossipRouter(
                 .plus(peersFromMesh)
                 .distinct()
                 .minus(receivedFrom)
-                .filterNot { peerDoesNotWantMessage(it, pubMsg.messageId) }
+                .filterNot {
+                    peerDoesNotWantMessage(it, pubMsg.messageId)
+                        .also { suppressed -> if (suppressed) GossipForwardStats.suppressedByIDontWant.incrementAndGet() }
+                }
                 .filterNot { peerRequestsPartial(it.peerId, pubMsg.topics) }
-                .forEach { submitPublishMessageNoPromise(it, pubMsg) }
+                .forEach {
+                    GossipForwardStats.forwards.incrementAndGet()
+                    submitPublishMessageNoPromise(it, pubMsg)
+                }
             mCache += pubMsg
         }
         flushAllPending()
