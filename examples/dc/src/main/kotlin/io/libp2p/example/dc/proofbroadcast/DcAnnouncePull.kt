@@ -1,7 +1,13 @@
 package io.libp2p.example.dc.proofbroadcast
 
+import io.libp2p.core.Connection
+import io.libp2p.core.ConnectionHandler
 import io.libp2p.core.PeerId
+import io.libp2p.core.Stream
 import io.libp2p.core.multistream.ProtocolBinding
+import io.libp2p.core.multistream.StrictProtocolBinding
+import io.libp2p.protocol.ProtocolHandler
+import io.libp2p.protocol.ProtocolMessageHandler
 import io.libp2p.quicsim.core.schedule.impl.toCurrentTimeSupplier
 import io.libp2p.quicsim.core.schedule.impl.toScheduledExecutorService
 import io.libp2p.quicsim.program.NodeProgram
@@ -13,12 +19,15 @@ import io.libp2p.waggle.WaggleConfig
 import io.libp2p.waggle.WaggleMessage
 import io.libp2p.waggle.WaggleTopicChannel
 import io.libp2p.waggle.WaggleTopicHandler
+import io.netty.buffer.ByteBuf
+import io.netty.buffer.Unpooled
+import io.netty.handler.codec.LengthFieldBasedFrameDecoder
+import io.netty.handler.codec.LengthFieldPrepender
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
 import java.util.BitSet
 import java.util.Random
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.atomic.AtomicLongArray
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.ZERO
@@ -33,21 +42,36 @@ class DcPullProof(val index: Int, val producer: SimNodeId, val publishAt: Durati
     }
 }
 
+/** How [DcAnnouncePull] carries its messages. */
+enum class DcPullTransport {
+    /**
+     * Two application-driven Waggle topics: announcements, fetches and "missing" answers on one,
+     * proofs on the other, each a long-lived stream per connection and direction.
+     */
+    WAGGLE,
+
+    /**
+     * One libp2p stream per request, as leansim's rust-libp2p `request_response`: the requester
+     * opens a stream, negotiates the protocol, writes an announcement or a fetch and reads one
+     * answer (an acknowledgement, the proof or "missing"). Answers to several fetches on one
+     * connection go out side by side, each on its own stream.
+     */
+    STREAMS
+}
+
 /**
  * Whole proofs disseminated by announce and pull, as in Kamil Salakhiev's leansim
- * (`announce_pull` in `src/node/subnet_proof_run.rs`), over two application-driven Waggle
- * topics on every node, next to its gossip program and over the same QUIC connections:
+ * (`announce_pull` in `src/node/subnet_proof_run.rs`), on every node next to its gossip program
+ * and over the same QUIC connections:
  *
  * - a host that holds a proof (its producer at the release, anyone else once the whole proof
- *   arrived) announces it to every peer, and to every peer that subscribes later;
+ *   arrived) announces it to every peer, and to every peer that connects later;
  * - a host that lacks it fetches it from one announcer at a time, the first one first; the
- *   others wait as fallbacks, tried when a fetch is answered "missing", times out
+ *   others wait as fallbacks, tried when a fetch is answered "missing", fails, times out
  *   ([requestTimeout], 10 s as in leansim) or the peer leaves;
  * - a host serves every fetch it gets, without limit.
  *
- * Announcements, fetches and "missing" answers travel on a control topic and proofs on a data
- * topic, so that each is its own QUIC stream and control messages need not wait behind proofs
- * already queued on a connection, as leansim's request-response streams need not either.
+ * [transport] picks how the messages travel; see [DcPullTransport].
  *
  * What a node did is kept in thread-safe arrays, counting only what happened from
  * [measureFrom] on, so that warm-up rounds are left out.
@@ -56,6 +80,7 @@ class DcAnnouncePull(
     nodeCount: Int,
     val proofs: List<DcPullProof>,
     private val completeAt: Duration,
+    private val transport: DcPullTransport = DcPullTransport.WAGGLE,
     private val requestTimeout: Duration = 10.seconds,
     private val seed: Long = 1,
     private val measureFrom: Duration = ZERO
@@ -63,7 +88,7 @@ class DcAnnouncePull(
     /** When each node first held each proof, in nanoseconds of simulated time; -1 if never. */
     private val completedAt = AtomicLongArray(nodeCount * proofs.size).also { a -> (0 until a.length()).forEach { a.set(it, -1) } }
 
-    /** Message bytes each node queued for sending: proofs plus control messages, framing aside. */
+    /** Message bytes each node sent: proofs plus control messages, framing aside. */
     val bytesSent = AtomicLongArray(nodeCount)
     val announcementsSent = AtomicLongArray(nodeCount)
     val fetchesSent = AtomicLongArray(nodeCount)
@@ -82,11 +107,15 @@ class DcAnnouncePull(
     fun programOf(id: SimNodeId): NodeProgram = Program(id)
 
     fun describe() = "${proofs.size} whole proofs of $proofBytes B from ${proofs.map { it.producer }.distinct().size} producers, " +
-        "announced to every peer and pulled from one announcer at a time (fetch timeout $requestTimeout)"
+        "announced to every peer and pulled from one announcer at a time (fetch timeout $requestTimeout), " +
+        when (transport) {
+            DcPullTransport.WAGGLE -> "over Waggle topics"
+            DcPullTransport.STREAMS -> "one libp2p stream per request"
+        }
 
     private class Pull {
         var active: PeerId? = null
-        var timeout: ScheduledFuture<*>? = null
+        var attempt = 0
         val untried = ArrayDeque<PeerId>()
         val seen = HashSet<PeerId>()
     }
@@ -94,9 +123,7 @@ class DcAnnouncePull(
     private inner class Program(override val simNodeId: SimNodeId) : NodeProgram {
         override val completeFuture = CompletableFuture<Unit>()
         private lateinit var context: SimContext
-        private lateinit var waggle: Waggle
-        private var control: WaggleTopicChannel? = null
-        private var data: WaggleTopicChannel? = null
+        private lateinit var wire: Wire
         private val held = BitSet()
         private val pulls = HashMap<Int, Pull>()
 
@@ -108,51 +135,47 @@ class DcAnnouncePull(
 
         override fun createProtocols(context: SimContext): List<ProtocolBinding<*>> {
             this.context = context
-            waggle = Waggle(
-                WaggleConfig(maxConnectionQueueLimit = 1_000_000, maxProtobufSize = proofBytes + 1024),
-                context.scheduler.toScheduledExecutorService(),
-                Random(seed * 7919 + simNodeId),
-                context.timer.toCurrentTimeSupplier(),
-                ::now
-            )
-            return listOf(waggle)
+            wire = when (transport) {
+                DcPullTransport.WAGGLE -> WaggleWire()
+                DcPullTransport.STREAMS -> StreamWire()
+            }
+            return listOf(wire.binding)
         }
 
         override fun start(simContext: SimContext, networkContext: NetworkContext): CompletableFuture<Unit> {
-            waggle.subscribe(CONTROL_TOPIC, Control()).thenAccept { control = it }
-            waggle.subscribe(DATA_TOPIC, Data()).thenAccept { data = it }
-            byProducer[simNodeId].orEmpty().forEach { proof ->
-                after(proof.publishAt) { waggle.scheduler.execute { hold(proof.index) } }
-            }
+            wire.start(networkContext)
+            byProducer[simNodeId].orEmpty().forEach { proof -> after(proof.publishAt) { hold(proof.index) } }
             after(completeAt) { completeFuture.complete(Unit) }
             return CompletableFuture.completedFuture(Unit)
         }
 
         private fun after(at: Duration, task: () -> Unit) {
-            context.scheduler.executeAfterDelay((at - context.timer.elapsedTime()).coerceAtLeast(ZERO)) {
-                try {
-                    task()
-                } catch (e: Exception) {
-                    System.err.println("announce-pull node $simNodeId: $e")
-                    e.printStackTrace()
-                }
+            context.scheduler.executeAfterDelay((at - context.timer.elapsedTime()).coerceAtLeast(ZERO)) { wire.execute { guarded(task) } }
+        }
+
+        private fun guarded(task: () -> Unit) {
+            try {
+                task()
+            } catch (e: Exception) {
+                System.err.println("announce-pull node $simNodeId: $e")
+                e.printStackTrace()
             }
         }
 
-        private fun sendControl(peer: PeerId, kind: Byte, proof: Int) {
-            val message = WaggleMessage(idOf(proof), byteArrayOf(kind))
-            if (control?.send(peer, message) == true) count(bytesSent, message.size.toLong()) else count(sendErrors)
-        }
+        // ------------------------------------------------------------ the protocol
 
         private fun hold(proof: Int) {
             if (held[proof]) return
             held.set(proof)
             completedAt.compareAndSet(simNodeId * proofs.size + proof, -1, now())
-            pulls.remove(proof)?.timeout?.cancel(false)
-            control?.subscribedPeers()?.forEach { peer ->
-                sendControl(peer, ANNOUNCE, proof)
-                count(announcementsSent)
-            }
+            pulls.remove(proof)
+            wire.peers().forEach { announce(it, proof) }
+        }
+
+        private fun announce(peer: PeerId, proof: Int) {
+            count(announcementsSent)
+            count(bytesSent, CONTROL_BYTES)
+            wire.announce(peer, proof)
         }
 
         private fun next(proof: Int) {
@@ -160,71 +183,261 @@ class DcAnnouncePull(
             if (held[proof] || pull.active != null) return
             val peer = pull.untried.poll() ?: return
             pull.active = peer
+            val attempt = ++pull.attempt
             count(fetchesSent)
-            sendControl(peer, FETCH, proof)
-            pull.timeout = waggle.scheduler.schedule(requestTimeout.inWholeNanoseconds) { failed(proof, peer) }
+            count(bytesSent, CONTROL_BYTES)
+            wire.fetch(peer, proof)
+            after(context.timer.elapsedTime() + requestTimeout) {
+                if (pulls[proof]?.attempt == attempt) failed(proof, peer)
+            }
         }
 
-        private fun failed(proof: Int, peer: PeerId) {
+        fun failed(proof: Int, peer: PeerId) {
             val pull = pulls[proof] ?: return
             if (pull.active != peer) return
             count(fetchesFailed)
             pull.active = null
-            pull.timeout?.cancel(false)
             next(proof)
         }
 
-        private inner class Control : WaggleTopicHandler {
-            override fun onPeerSubscribed(peerId: PeerId) {
-                held.stream().forEach { sendControl(peerId, ANNOUNCE, it) }
+        fun onPeerConnected(peer: PeerId) {
+            held.stream().forEach { announce(peer, it) }
+        }
+
+        fun onPeerGone(peer: PeerId) {
+            pulls.filterValues { it.active == peer }.keys.toList().forEach { failed(it, peer) }
+        }
+
+        fun onAnnounce(peer: PeerId, proof: Int) {
+            if (held[proof]) return
+            val pull = pulls.getOrPut(proof) { Pull() }
+            if (pull.seen.add(peer)) pull.untried.add(peer)
+            next(proof)
+        }
+
+        /** The proof to answer a fetch with, or `null` for "missing". */
+        fun onFetch(proof: Int): ByteArray? =
+            if (held[proof]) {
+                count(proofsServed)
+                count(bytesSent, proofs[proof].data.size + CONTROL_BYTES)
+                proofs[proof].data
+            } else {
+                count(missingSent)
+                count(bytesSent, CONTROL_BYTES)
+                null
             }
 
-            override fun onPeerUnsubscribed(peerId: PeerId) {
-                pulls.filterValues { it.active == peerId }.keys.toList().forEach { failed(it, peerId) }
+        fun onProof(proof: Int, size: Int) {
+            if (size != proofs[proof].data.size) return
+            if (held[proof]) count(duplicateProofs) else hold(proof)
+        }
+
+        fun proofOf(id: Int): Int? = id.takeIf { it in proofs.indices }
+
+        // ------------------------------------------------------------ transports
+
+        private abstract inner class Wire {
+            abstract val binding: ProtocolBinding<*>
+            abstract fun start(networkContext: NetworkContext)
+            abstract fun peers(): List<PeerId>
+            abstract fun announce(peer: PeerId, proof: Int)
+            abstract fun fetch(peer: PeerId, proof: Int)
+
+            /** Runs [task] where the transport may be called from. */
+            open fun execute(task: () -> Unit) = task()
+        }
+
+        private inner class WaggleWire : Wire() {
+            private val waggle = Waggle(
+                WaggleConfig(maxConnectionQueueLimit = 1_000_000, maxProtobufSize = proofBytes + 1024),
+                context.scheduler.toScheduledExecutorService(),
+                Random(seed * 7919 + simNodeId),
+                context.timer.toCurrentTimeSupplier(),
+                ::now
+            )
+            private var control: WaggleTopicChannel? = null
+            private var data: WaggleTopicChannel? = null
+            override val binding = waggle
+
+            override fun start(networkContext: NetworkContext) {
+                waggle.subscribe(CONTROL_TOPIC, Control()).thenAccept { control = it }
+                waggle.subscribe(DATA_TOPIC, Data()).thenAccept { data = it }
             }
 
-            override fun onMessage(peerId: PeerId, message: WaggleMessage) {
-                val proof = proofOf(message.objectId) ?: return
-                when (message.metadata?.singleOrNull()) {
-                    ANNOUNCE -> if (!held[proof]) {
-                        val pull = pulls.getOrPut(proof) { Pull() }
-                        if (pull.seen.add(peerId)) pull.untried.add(peerId)
-                        next(proof)
-                    }
-                    FETCH -> {
-                        val sent = held[proof] && data?.send(peerId, WaggleMessage(idOf(proof), byteArrayOf(PROOF), proofs[proof].data)) == true
-                        if (sent) {
-                            count(proofsServed)
-                            count(bytesSent, proofs[proof].data.size + 5L)
-                        } else {
-                            count(missingSent)
-                            sendControl(peerId, MISSING, proof)
+            override fun execute(task: () -> Unit) = waggle.scheduler.execute(task)
+            override fun peers() = control?.subscribedPeers().orEmpty()
+            override fun announce(peer: PeerId, proof: Int) = sendControl(peer, ANNOUNCE, proof)
+            override fun fetch(peer: PeerId, proof: Int) = sendControl(peer, FETCH, proof)
+
+            private fun sendControl(peer: PeerId, kind: Byte, proof: Int) {
+                if (control?.send(peer, WaggleMessage(idOf(proof), byteArrayOf(kind))) != true) count(sendErrors)
+            }
+
+            private fun proofOf(id: ByteArray): Int? = if (id.size == 4) proofOf(ByteBuffer.wrap(id).int) else null
+
+            private inner class Control : WaggleTopicHandler {
+                override fun onPeerSubscribed(peerId: PeerId) = onPeerConnected(peerId)
+                override fun onPeerUnsubscribed(peerId: PeerId) = onPeerGone(peerId)
+
+                override fun onMessage(peerId: PeerId, message: WaggleMessage) {
+                    val proof = proofOf(message.objectId) ?: return
+                    when (message.metadata?.singleOrNull()) {
+                        ANNOUNCE -> onAnnounce(peerId, proof)
+                        FETCH -> {
+                            // answered "missing" unless the proof can go out on the data topic
+                            if (held[proof] && data?.send(peerId, WaggleMessage(idOf(proof), byteArrayOf(PROOF), proofs[proof].data)) == true) {
+                                onFetch(proof)
+                            } else {
+                                count(missingSent)
+                                count(bytesSent, CONTROL_BYTES)
+                                sendControl(peerId, MISSING, proof)
+                            }
                         }
+                        MISSING -> failed(proof, peerId)
                     }
-                    MISSING -> failed(proof, peerId)
+                }
+            }
+
+            private inner class Data : WaggleTopicHandler {
+                override fun onMessage(peerId: PeerId, message: WaggleMessage) {
+                    val proof = proofOf(message.objectId) ?: return
+                    onProof(proof, message.pieces?.size ?: -1)
                 }
             }
         }
 
-        private inner class Data : WaggleTopicHandler {
-            override fun onMessage(peerId: PeerId, message: WaggleMessage) {
-                val proof = proofOf(message.objectId) ?: return
-                if (message.pieces?.size != proofs[proof].data.size) return
-                if (held[proof]) count(duplicateProofs) else hold(proof)
+        private inner class StreamWire : Wire() {
+            /** The connection to each peer the requests go over. */
+            private val connections = LinkedHashMap<PeerId, Connection>()
+            private val protocol = RequestProtocol()
+            override val binding = StrictProtocolBinding<Requester>(STREAM_PROTOCOL, protocol)
+
+            override fun start(networkContext: NetworkContext) {
+                val host = networkContext.myHost
+                host.addConnectionHandler(ConnectionHandler { connection -> guarded { connected(connection) } })
+                host.network.connections.forEach { connected(it) }
+            }
+
+            private fun connected(connection: Connection) {
+                val peer = connection.secureSession().remoteId
+                if (connections.putIfAbsent(peer, connection) != null) return
+                connection.closeFuture().thenAccept {
+                    guarded {
+                        if (connections[peer] === connection) {
+                            connections.remove(peer)
+                            onPeerGone(peer)
+                        }
+                    }
+                }
+                onPeerConnected(peer)
+            }
+
+            override fun peers() = connections.keys.toList()
+
+            override fun announce(peer: PeerId, proof: Int) = request(peer, ANNOUNCE, proof)
+
+            override fun fetch(peer: PeerId, proof: Int) = request(peer, FETCH, proof)
+
+            private fun request(peer: PeerId, kind: Byte, proof: Int) {
+                val connection = connections[peer]
+                if (connection == null) {
+                    requestFailed(peer, kind, proof)
+                    return
+                }
+                connection.muxerSession().createStream(binding).controller
+                    .thenAccept { requester -> guarded { requester.send(kind, proof) { requestFailed(peer, kind, proof) } } }
+                    .exceptionally {
+                        guarded { requestFailed(peer, kind, proof) }
+                        null
+                    }
+            }
+
+            private fun requestFailed(peer: PeerId, kind: Byte, proof: Int) {
+                count(sendErrors)
+                if (kind == FETCH) failed(proof, peer)
+            }
+
+            fun frame(kind: Byte, proof: Int, data: ByteArray? = null): ByteBuf {
+                val header = Unpooled.buffer(5).writeByte(kind.toInt()).writeInt(proof)
+                return if (data == null) header else Unpooled.wrappedBuffer(header, Unpooled.wrappedBuffer(data))
+            }
+
+            /** The requesting end of a stream: one request, one answer. */
+            inner class Requester(private val stream: Stream) : ProtocolMessageHandler<ByteBuf> {
+                private var onFailure: (() -> Unit)? = null
+                private var answered = false
+
+                fun send(kind: Byte, proof: Int, onFailure: () -> Unit) {
+                    this.onFailure = onFailure
+                    stream.writeAndFlush(frame(kind, proof))
+                }
+
+                override fun onMessage(stream: Stream, msg: ByteBuf) = guarded {
+                    answered = true
+                    val kind = msg.readByte()
+                    val proof = proofOf(msg.readInt())
+                    stream.close()
+                    if (proof == null) return@guarded
+                    when (kind) {
+                        PROOF -> onProof(proof, msg.readableBytes())
+                        MISSING -> failed(proof, stream.remotePeerId())
+                    }
+                }
+
+                override fun onClosed(stream: Stream) = guarded { if (!answered) onFailure?.invoke() }
+            }
+
+            /** The answering end of a stream. */
+            inner class Responder : ProtocolMessageHandler<ByteBuf> {
+                override fun onMessage(stream: Stream, msg: ByteBuf) = guarded {
+                    val kind = msg.readByte()
+                    val proof = proofOf(msg.readInt()) ?: return@guarded
+                    val answer = when (kind) {
+                        ANNOUNCE -> {
+                            onAnnounce(stream.remotePeerId(), proof)
+                            count(bytesSent, CONTROL_BYTES)
+                            frame(ACK, proof)
+                        }
+                        FETCH -> onFetch(proof)?.let { frame(PROOF, proof, it) } ?: frame(MISSING, proof)
+                        else -> return@guarded
+                    }
+                    stream.writeAndFlush(answer)
+                    stream.closeWrite()
+                }
+            }
+
+            inner class RequestProtocol : ProtocolHandler<Requester>(Long.MAX_VALUE, Long.MAX_VALUE) {
+                override fun initProtocolStream(stream: Stream) {
+                    stream.pushHandler(LengthFieldBasedFrameDecoder(proofBytes + 1024, 0, 4, 0, 4))
+                    stream.pushHandler(LengthFieldPrepender(4))
+                }
+
+                override fun onStartInitiator(stream: Stream): CompletableFuture<Requester> {
+                    val requester = Requester(stream)
+                    stream.pushHandler(requester)
+                    return CompletableFuture.completedFuture(requester)
+                }
+
+                override fun onStartResponder(stream: Stream): CompletableFuture<Requester> {
+                    stream.pushHandler(Responder())
+                    return CompletableFuture.completedFuture(Requester(stream))
+                }
             }
         }
-
-        private fun proofOf(id: ByteArray): Int? =
-            if (id.size == 4) ByteBuffer.wrap(id).int.takeIf { it in proofs.indices } else null
     }
 
     companion object {
         const val CONTROL_TOPIC = "/leanvm/proof-pull/control"
         const val DATA_TOPIC = "/leanvm/proof-pull/data"
+        const val STREAM_PROTOCOL = "/leanvm/proof-pull/1"
+
+        /** An announcement, a fetch or an answer without a proof: kind and proof index. */
+        private const val CONTROL_BYTES = 5L
         private const val ANNOUNCE: Byte = 1
         private const val FETCH: Byte = 2
         private const val MISSING: Byte = 3
         private const val PROOF: Byte = 4
+        private const val ACK: Byte = 5
 
         private fun idOf(proof: Int): ByteArray = ByteBuffer.allocate(4).putInt(proof).array()
     }

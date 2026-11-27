@@ -126,6 +126,8 @@ class QuicTransport @JvmOverloads constructor(
                 initialMaxStreamDataBidirectionalLocal(it).initialMaxStreamDataBidirectionalRemote(it)
             }
             System.getProperty("libp2p.quic.initialMaxData")?.toLong()?.let { initialMaxData(it) }
+            // `-Dlibp2p.quic.initialMaxStreams=N`: concurrent bidirectional streams a peer may open (64 by default)
+            System.getProperty("libp2p.quic.initialMaxStreams")?.toLong()?.let { initialMaxStreamsBidirectional(it) }
             // `-Dlibp2p.quic.maxSendUdpPayloadSize=N`: largest datagram quiche sends (1200 by default).
             System.getProperty("libp2p.quic.maxSendUdpPayloadSize")?.toLong()?.let { maxSendUdpPayloadSize(it) }
             // `-Dlibp2p.quic.hystart=false`: leave slow start only on loss, not on HyStart++'s RTT signal.
