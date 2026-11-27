@@ -14,8 +14,10 @@ import io.libp2p.example.dc.DcSlotMessageSchedule
 import io.libp2p.example.dc.DcSlotMessageTopics
 import io.libp2p.example.dc.DcSlotMessageType
 import io.libp2p.example.dc.peerGraph
+import io.libp2p.example.dc.proofbroadcast.DcAnnouncePull
 import io.libp2p.example.dc.proofbroadcast.DcProofAggregate
 import io.libp2p.example.dc.proofbroadcast.DcProofBroadcast
+import io.libp2p.example.dc.proofbroadcast.DcPullProof
 import io.libp2p.pubsub.gossip.GossipParams
 import io.libp2p.quicsim.runner.DatagramTrafficAggregate
 import io.libp2p.waggle.proofbroadcast.ProofBroadcastConfig
@@ -49,7 +51,7 @@ import kotlin.time.Duration.Companion.seconds
  * ./gradlew :examples:dc:simulation --tests "*DcProofPropagationRunnerTest*" -Ddc.proof.mode=waggle -Ddc.proof.copies=4
  * ```
  *
- * Switches (all `-Ddc.proof.*`): `mode` (gossip | waggle), `nodes` (3713), `superFraction` (0.181),
+ * Switches (all `-Ddc.proof.*`): `mode` (gossip | waggle | pull, announce and pull of whole proofs), `nodes` (3713), `superFraction` (0.181),
  * `peers` (34), `committees` (16), `copies` (4), `proofBytes` (200000), `releaseMs` (1000, into
  * the slot), `d`/`dLow`/`dHigh` (8/4/12, the report's mesh-8 setting), `heartbeatMs` (700),
  * `headerCheckMs` (0), `pushPeers` (2), `announceMs` (50), `requestTimeoutMs` (500, plus 16 us per chunk
@@ -68,7 +70,7 @@ class DcProofPropagationRunnerTest {
     @Test
     fun `proof propagation`() {
         val mode = prop("mode") ?: "waggle"
-        require(mode == "gossip" || mode == "waggle") { "mode must be gossip or waggle, got $mode" }
+        require(mode in listOf("gossip", "waggle", "pull")) { "mode must be gossip, waggle or pull, got $mode" }
         val nodeCount = prop("nodes")?.toInt() ?: 3713
         val superCount = Math.round(nodeCount * (prop("superFraction")?.toDouble() ?: 0.181)).toInt()
         val peers = prop("peers")?.toInt() ?: 34
@@ -202,10 +204,27 @@ class DcProofPropagationRunnerTest {
             )
         }
 
+        val pull = if (mode != "pull") {
+            null
+        } else {
+            DcAnnouncePull(
+                nodeCount = network.nodeCount,
+                proofs = (0..warmup).flatMap { round ->
+                    val publishers = producersOf(round)
+                    (0 until proofCount).map { i ->
+                        DcPullProof.create(round * proofCount + i, publishers[i], runConfig.slotTimes[round] + release, proofBytes, seed)
+                    }
+                },
+                completeAt = runConfig.completeAt,
+                seed = seed,
+                measureFrom = measuredFrom
+            )
+        }
+
         println(
             "Proof propagation [$mode]: ${network.nodeCount} hosts ($superCount supernodes), ~$peers peers, " +
                 "$committees committees x $copies proofs of $proofBytes B released at $release into the slot; " +
-                (if (mode == "gossip") "gossip D=$d/$dLow/$dHigh heartbeat=${heartbeat}ms IDONTWANT from $idontwantBytes B, IHAVE to max($dLazy, $gossipFactor of the rest)" else waggle!!.describe()) +
+                (if (mode == "gossip") "gossip D=$d/$dLow/$dHigh heartbeat=${heartbeat}ms IDONTWANT from $idontwantBytes B, IHAVE to max($dLazy, $gossipFactor of the rest)" else waggle?.describe() ?: pull!!.describe()) +
                 (if (warmup > 0) "; measured after $warmup warm-up rounds ${roundInterval.inWholeMilliseconds} ms apart" else "")
         )
         val sentSizes = DcDatagramSizes(network.nodeCount, from = releaseAt, until = runConfig.completeAt)
@@ -213,7 +232,7 @@ class DcProofPropagationRunnerTest {
         val report = DcScenario.run(
             network = network,
             graph = graph,
-            config = runConfig.copy(companionProgram = waggle?.let { it::programOf }),
+            config = runConfig.copy(companionProgram = waggle?.let { it::programOf } ?: pull?.let { it::programOf }),
             messageSchedules = schedules,
             extraDatagramRecorder = sentSizes,
             onComplete = { _, datagrams -> trace = datagrams }
@@ -225,6 +244,8 @@ class DcProofPropagationRunnerTest {
         // When each host held each proof, in seconds from the release
         val arrival: (Int, Int) -> Double? = if (waggle != null) {
             { node, i -> waggle.completedAt(node, warmup * proofCount + i)?.let { (it - releaseAt).inWholeMicroseconds / 1e6 } }
+        } else if (pull != null) {
+            { node, i -> pull.completedAt(node, warmup * proofCount + i)?.let { (it - releaseAt).inWholeMicroseconds / 1e6 } }
         } else {
             val (allPublished, deliveries) = report.rawMessages.getValue(DcSlotMessageType.AGGREGATES)
             val published = allPublished.filter { it.message.slotIndex == warmup }
@@ -272,6 +293,15 @@ class DcProofPropagationRunnerTest {
                     avg(waggle.chunksServed), avg(waggle.requestsSent), avg(waggle.requestsRetried), avg(waggle.announcementsSent),
                     avg(waggle.sendErrors), avg(waggle.validChunks), avg(waggle.duplicateChunks),
                     (0 until waggle.penalties.length()).sumOf { waggle.penalties.get(it) }
+                )
+            )
+            println("udp packets sent/host=%.0f".format(measured().packetsSent.toDouble() / network.nodeCount))
+        } else if (pull != null) {
+            fun avg(a: java.util.concurrent.atomic.AtomicLongArray) = (0 until a.length()).sumOf { a.get(it) }.toDouble() / a.length()
+            println(
+                "pull: app bytes sent/host=%.2f MB, announcements/host=%.0f fetches/host=%.1f (failed %.2f) served/host=%.1f missing/host=%.2f duplicate proofs/host=%.2f send errors/host=%.2f".format(
+                    avg(pull.bytesSent) / 1e6, avg(pull.announcementsSent), avg(pull.fetchesSent), avg(pull.fetchesFailed),
+                    avg(pull.proofsServed), avg(pull.missingSent), avg(pull.duplicateProofs), avg(pull.sendErrors)
                 )
             )
             println("udp packets sent/host=%.0f".format(measured().packetsSent.toDouble() / network.nodeCount))
