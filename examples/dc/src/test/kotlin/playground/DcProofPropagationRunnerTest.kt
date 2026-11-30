@@ -402,6 +402,10 @@ class DcProofPropagationRunnerTest {
      */
     private fun printHops(pull: DcAnnouncePull, network: DcNetwork<*>) {
         val hops = pull.hops.toList()
+        if (hops.isEmpty()) {
+            println("hops: none")
+            return
+        }
         val groupOf = network.nodes.associate { it.simNodeId to it.groupName }
         val depth = HashMap<Pair<Int, Int>, Int>()
         hops.sortedBy { it.receivedAt }.forEach { h -> depth[h.node to h.proof] = (depth[h.server to h.proof] ?: 0) + 1 }

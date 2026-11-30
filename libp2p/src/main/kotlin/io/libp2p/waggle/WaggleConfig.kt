@@ -10,14 +10,20 @@ import java.time.Duration
  *   [Waggle.publish] call sends to
  * @param gossipFanout the number of other subscribed peers, chosen at random, that a
  *   node advertises its updated metadata to after receiving data
+ * @param sendUrgency over QUIC, the RFC 9218 urgency (0-7, lower first) this node sends the
+ *   topic's messages to a subscriber with; `null` leaves the transport's default
+ * @param sendIncremental over QUIC, whether streams of the same urgency take turns with this one
  */
 data class WaggleTopicConfig(
     val publishFanout: Int = 50,
-    val gossipFanout: Int = 50
+    val gossipFanout: Int = 50,
+    val sendUrgency: Int? = null,
+    val sendIncremental: Boolean = true
 ) {
     init {
         require(publishFanout > 0) { "publishFanout must be positive" }
         require(gossipFanout > 0) { "gossipFanout must be positive" }
+        require(sendUrgency == null || sendUrgency in 0..7) { "sendUrgency must be between 0 and 7" }
     }
 }
 

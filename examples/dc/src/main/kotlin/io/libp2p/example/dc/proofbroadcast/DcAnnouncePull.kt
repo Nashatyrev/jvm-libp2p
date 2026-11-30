@@ -19,6 +19,7 @@ import io.libp2p.waggle.Waggle
 import io.libp2p.waggle.WaggleConfig
 import io.libp2p.waggle.WaggleMessage
 import io.libp2p.waggle.WaggleTopicChannel
+import io.libp2p.waggle.WaggleTopicConfig
 import io.libp2p.waggle.WaggleTopicHandler
 import io.netty.buffer.ByteBuf
 import io.netty.buffer.Unpooled
@@ -63,7 +64,13 @@ enum class DcPullTransport {
     WAGGLE_ANNOUNCE,
 
     /** Announcements each on a stream of their own, fetches and proofs on Waggle topics. */
-    STREAM_ANNOUNCE
+    STREAM_ANNOUNCE,
+
+    /**
+     * Announcements, fetches and "missing" answers on a Waggle topic; the server pushes each proof
+     * it serves on a stream of its own.
+     */
+    WAGGLE_CONTROL
 }
 
 /**
@@ -162,6 +169,12 @@ class DcAnnouncePull(
             DcPullTransport.STREAMS -> "one libp2p stream per request" + if (sequentialServing) ", proofs served one after another" else ""
             DcPullTransport.WAGGLE_ANNOUNCE -> "announcements on a Waggle topic, a stream per fetch" + if (sequentialServing) ", proofs served one after another" else ""
             DcPullTransport.STREAM_ANNOUNCE -> "a stream per announcement, fetches and proofs on Waggle topics"
+            DcPullTransport.WAGGLE_CONTROL ->
+                "announcements and fetches on a Waggle topic, each proof pushed on a stream of its own" +
+                    if (sequentialServing) ", one after another" else ""
+        } + when (controlUrgency) {
+            null -> ""
+            else -> ", control at urgency $controlUrgency"
         }
 
     private class Pull {
@@ -193,6 +206,7 @@ class DcAnnouncePull(
                 DcPullTransport.STREAMS -> StreamWire()
                 DcPullTransport.WAGGLE_ANNOUNCE -> SplitWire(announceVia = WaggleWire(), fetchVia = StreamWire())
                 DcPullTransport.STREAM_ANNOUNCE -> SplitWire(announceVia = StreamWire(), fetchVia = WaggleWire())
+                DcPullTransport.WAGGLE_CONTROL -> WaggleWire(pushVia = StreamWire().also { it.reportsPeers = false })
             }
             return wire.bindings
         }
@@ -357,9 +371,14 @@ class DcAnnouncePull(
             override fun execute(task: () -> Unit) = (if (announceVia is WaggleWire) announceVia else fetchVia).execute(task)
         }
 
-        private inner class WaggleWire : Wire() {
+        /** Waggle topics; with [pushVia], the proofs it serves go out over that wire's streams instead of the data topic. */
+        private inner class WaggleWire(private val pushVia: StreamWire? = null) : Wire() {
             private val waggle = Waggle(
-                WaggleConfig(maxConnectionQueueLimit = 1_000_000, maxProtobufSize = proofBytes + 1024),
+                WaggleConfig(
+                    maxConnectionQueueLimit = 1_000_000,
+                    maxProtobufSize = proofBytes + 1024,
+                    topicConfigs = controlUrgency?.let { mapOf(Waggle.topicOf(CONTROL_TOPIC) to WaggleTopicConfig(sendUrgency = it)) }.orEmpty()
+                ),
                 context.scheduler.toScheduledExecutorService(),
                 Random(seed * 7919 + simNodeId),
                 context.timer.toCurrentTimeSupplier(),
@@ -368,11 +387,16 @@ class DcAnnouncePull(
             private var control: WaggleTopicChannel? = null
             private var data: WaggleTopicChannel? = null
             override val binding = waggle
+            override val bindings get() = listOf(waggle) + pushVia?.bindings.orEmpty()
 
             override fun start(networkContext: NetworkContext) {
                 waggle.subscribe(CONTROL_TOPIC, Control()).thenAccept { control = it }
                 waggle.subscribe(DATA_TOPIC, Data()).thenAccept { data = it }
+                pushVia?.start(networkContext)
             }
+
+            private fun sendProof(peer: PeerId, proof: Int): Boolean =
+                pushVia?.push(peer, proof) ?: (data?.send(peer, WaggleMessage(idOf(proof), byteArrayOf(PROOF), proofs[proof].data)) == true)
 
             override fun execute(task: () -> Unit) = waggle.scheduler.execute(task)
             override fun peers() = control?.subscribedPeers().orEmpty()
@@ -394,8 +418,8 @@ class DcAnnouncePull(
                     when (message.metadata?.singleOrNull()) {
                         ANNOUNCE -> onAnnounce(peerId, proof)
                         FETCH -> {
-                            // answered "missing" unless the proof can go out on the data topic
-                            if (held[proof] && data?.send(peerId, WaggleMessage(idOf(proof), byteArrayOf(PROOF), proofs[proof].data)) == true) {
+                            // answered "missing" unless the proof can go out
+                            if (held[proof] && sendProof(peerId, proof)) {
                                 onFetch(peerId, proof)
                             } else {
                                 count(missingSent)
@@ -463,6 +487,18 @@ class DcAnnouncePull(
                     }
             }
 
+            /** Opens a stream to [peer] and writes [proof] on it, unasked; `false` if there is no connection. */
+            fun push(peer: PeerId, proof: Int): Boolean {
+                val connection = connections[peer] ?: return false
+                connection.muxerSession().createStream(binding).controller
+                    .thenAccept { requester -> guarded { requester.push(proof) } }
+                    .exceptionally {
+                        guarded { count(sendErrors) }
+                        null
+                    }
+                return true
+            }
+
             private fun requestFailed(peer: PeerId, kind: Byte, proof: Int) {
                 count(sendErrors)
                 if (kind == FETCH) failed(proof, peer)
@@ -496,6 +532,16 @@ class DcAnnouncePull(
                     stream.writeAndFlush(frame(kind, proof))
                 }
 
+                /**
+                 * Writes [proof]; the receiver closes the stream once it has read it. Ending the
+                 * stream here would drop what QUIC had not yet taken of the proof.
+                 */
+                fun push(proof: Int) {
+                    answered = true
+                    if (sequentialServing) (stream as? QuicStream)?.setPriority(DEFAULT_URGENCY, incremental = false)
+                    stream.writeAndFlush(frame(PROOF, proof, proofs[proof].data))
+                }
+
                 override fun onMessage(stream: Stream, msg: ByteBuf) = guarded {
                     answered = true
                     if (measuring()) requestTimings += RequestTiming(this.kind == FETCH, sentAt - openedAt, now() - sentAt)
@@ -521,6 +567,12 @@ class DcAnnouncePull(
                     val kind = msg.readByte()
                     val proof = proofOf(msg.readInt()) ?: return@guarded
                     val answer = when (kind) {
+                        // pushed after a fetch on another wire: nothing to answer
+                        PROOF -> {
+                            onProof(stream.remotePeerId(), proof, msg.readableBytes())
+                            stream.close()
+                            return@guarded
+                        }
                         ANNOUNCE -> {
                             controlUrgency?.let { (stream as? QuicStream)?.setPriority(it, incremental = true) }
                             onAnnounce(stream.remotePeerId(), proof)

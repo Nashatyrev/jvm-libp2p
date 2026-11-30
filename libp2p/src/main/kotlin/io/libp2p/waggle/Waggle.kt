@@ -15,6 +15,7 @@ import io.libp2p.etc.types.toProtobuf
 import io.libp2p.etc.types.toWBytes
 import io.libp2p.etc.util.netty.mux.RemoteWriteClosed
 import io.libp2p.etc.util.netty.protobuf.LimitedProtobufVarint32FrameDecoder
+import io.libp2p.transport.quic.QuicStream
 import io.netty.buffer.ByteBuf
 import io.netty.buffer.ByteBufAllocator
 import io.netty.buffer.CompositeByteBuf
@@ -502,6 +503,9 @@ class Waggle @JvmOverloads constructor(
             return
         }
         peer!!
+        config.topicConfig(topic).let { topicConfig ->
+            topicConfig.sendUrgency?.let { (stream as? QuicStream)?.setPriority(it, topicConfig.sendIncremental) }
+        }
         // A peer that resubscribes before its old stream closed replaces it
         val first = !peerSubscribed(peer.peerId, topic)
         val replaced = peer.sendStreams.put(topic, SendStream(stream, ctx, peer))
