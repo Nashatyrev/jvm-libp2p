@@ -65,7 +65,8 @@ import kotlin.time.Duration.Companion.seconds
  * [DcLeansimCountries]), `sameProducers` (false: warm-up rounds have producers of their own), `idontwantBytes` (16384, the
  * IDONTWANT size threshold; 0 sends it for every message, a huge value never), `dLazy` (D) and
  * `gossipFactor` (0.25), the heartbeat IHAVE fan-out (0 and 0 send no IHAVE), `seed` (42),
- * `out` (CSV of per-host ready times).
+ * `out` (CSV of per-host ready times). `-Ddc.quicStatsAtMs=-50,1500` (gossip mode) snapshots every
+ * connection's QUIC cwnd, RTT and loss at these offsets from the start of the measured round's slot.
  */
 @Tag("simulation")
 class DcProofPropagationRunnerTest {
@@ -236,6 +237,7 @@ class DcProofPropagationRunnerTest {
                 completeAt = runConfig.completeAt,
                 transport = DcPullTransport.valueOf((prop("pullTransport") ?: "waggle").uppercase()),
                 sequentialServing = prop("pullSequential")?.toBoolean() ?: false,
+                controlUrgency = prop("pullControlUrgency")?.toInt(),
                 seed = seed,
                 measureFrom = measuredFrom
             )
@@ -252,7 +254,9 @@ class DcProofPropagationRunnerTest {
         val report = DcScenario.run(
             network = network,
             graph = graph,
-            config = runConfig.copy(companionProgram = waggle?.let { it::programOf } ?: pull?.let { it::programOf }),
+            config = DcScenarioRunnerTest.withQuicStats(
+                runConfig.copy(companionProgram = waggle?.let { it::programOf } ?: pull?.let { it::programOf })
+            ),
             messageSchedules = schedules,
             extraDatagramRecorder = sentSizes,
             onComplete = { _, datagrams -> trace = datagrams }
@@ -331,6 +335,7 @@ class DcProofPropagationRunnerTest {
                 )
             )
             println("udp packets sent/host=%.0f".format(measured().packetsSent.toDouble() / network.nodeCount))
+            printHops(pull, network)
             listOf(false to "announce", true to "fetch").forEach { (isFetch, label) ->
                 val timings = pull.requestTimings.filter { it.isFetch == isFetch }
                 fun ms(values: List<Long>, q: Double) = values.sorted().let { if (it.isEmpty()) Double.NaN else it[minOf(it.size - 1, (q * it.size).toInt())] / 1e6 }
@@ -364,6 +369,7 @@ class DcProofPropagationRunnerTest {
                     duplicates
                 )
             )
+            print(report.mesh)
         }
         // Sent datagrams by size from the release on: ACK-only packets are the smallest, a
         // metadata-only Waggle message fits under 200 B, chunks fill packets
@@ -385,6 +391,43 @@ class DcProofPropagationRunnerTest {
                 network.nodes.forEach { w.println("${it.simNodeId},${it.groupName},${readyByNode[it.simNodeId] ?: ""}") }
             }
             println("Per-host ready times written to $path")
+        }
+    }
+
+    /**
+     * Each hop of announce and pull split into its legs, by the server's group: from the server
+     * holding the proof until the requester heard its announcement, until the requester sent the
+     * fetch (non-zero while a fetch to another announcer was open), until the server read the
+     * fetch, until the whole proof arrived. Also how many hops a proof took to reach a host.
+     */
+    private fun printHops(pull: DcAnnouncePull, network: DcNetwork<*>) {
+        val hops = pull.hops.toList()
+        val groupOf = network.nodes.associate { it.simNodeId to it.groupName }
+        val depth = HashMap<Pair<Int, Int>, Int>()
+        hops.sortedBy { it.receivedAt }.forEach { h -> depth[h.node to h.proof] = (depth[h.server to h.proof] ?: 0) + 1 }
+        println(
+            "hops: %d, depth mean %.2f p90 %d max %d".format(
+                hops.size,
+                depth.values.average(),
+                depth.values.sorted().let { it[(0.9 * it.size).toInt()] },
+                depth.values.maxOrNull() ?: 0
+            )
+        )
+        fun line(label: String, values: List<Long>) {
+            val ms = values.map { it / 1e6 }.sorted()
+            if (ms.isEmpty()) return
+            fun pct(q: Double) = ms[minOf(ms.size - 1, (q * ms.size).toInt())]
+            println("  %-9s mean %6.1f  p10 %6.1f  p50 %6.1f  p90 %6.1f  p99 %6.1f ms".format(label, ms.average(), pct(0.1), pct(0.5), pct(0.9), pct(0.99)))
+        }
+        listOf("supernodes", "regular").forEach { group ->
+            val mine = hops.filter { groupOf[it.server] == group && it.announcedAt >= 0 && it.fetchReadAt >= 0 }
+            val heldAt = mine.map { h -> pull.completedAt(h.server, h.proof)!!.inWholeNanoseconds }
+            println("hops from $group servers (${mine.size}):")
+            line("announce", mine.indices.map { mine[it].announcedAt - heldAt[it] })
+            line("wait", mine.map { it.fetchSentAt - it.announcedAt })
+            line("request", mine.map { it.fetchReadAt - it.fetchSentAt })
+            line("answer", mine.map { it.receivedAt - it.fetchReadAt })
+            line("hop", mine.indices.map { mine[it].receivedAt - heldAt[it] })
         }
     }
 }
