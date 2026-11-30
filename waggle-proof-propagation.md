@@ -33,7 +33,10 @@ application-driven Waggle topic. The runner is `DcProofPropagationRunnerTest`.
   Kamil's version opens a stream per request; ours done that way is 0.6-0.9 s slower, all of it
   round trips. Both sides negotiate every stream in one round trip (multistream-select `V1`);
   with a 0-RTT negotiation (`-Dlibp2p.multistream.lazy=true`, as rust-libp2p's `V1Lazy`) the
-  stream version gets two thirds of the way back to Waggle.
+  stream version gets two thirds of the way back to Waggle. The last third is quiche sending
+  several proofs to one peer in turns, one stream each; sent one after another, a stream per
+  request matches Waggle (1.74 / 2.56 against 1.74 / 2.53 s). Its twice as many small packets cost
+  nothing.
 - **Latency**: our six-continent model averages 146 ms one way, the paths of Kamil's Shadow
   network 70 ms. On leansim's own country latencies our numbers sit at or below his, except his
   own protocol warm: cold it matches him, warm it gains 0.15 s where his gains 0.7 s, which we
@@ -351,13 +354,66 @@ most of the way back:
 | cold, four | 2.10 / 2.91 | 2.96 / 4.21 | 2.42 / 3.48 | 2.12 / 3.28 |
 | warm, four, latencies x 0.42 | 1.18 / 1.77 | 1.59 / 2.42 | 1.30 / 2.21 | 1.43 / 2.03 |
 
-With proofs also served one after another (`-Ddc.proof.pullSequential=true`) the stream variant
-reaches 1.78 / 2.65 s against Waggle's 1.75 / 2.45 s: the medians are level, the rest is what
-opening and closing a stream per message costs on the wire (1.25 against 1.17 times one copy in
-UDP bytes, about 34,000 packets under 80 bytes per host against 16,000). So of the 0.64 s the
-stream variant lost at the median, about two thirds was negotiation round trips and the rest
-answers interleaving on separate streams. Kamil's runs pay the round trips too: with `V1Lazy`
-his announce and pull would be faster still.
+Kamil's runs pay the round trips too: with `V1Lazy` his announce and pull would be faster still.
+
+### Where a stream per request loses the rest
+
+With 0-RTT negotiation a stream per request is still 0.15 s behind Waggle topics at the median
+and 0.35 s at p95, and it sends almost twice the UDP packets (53,800 per host against 28,900,
+nearly all the extra ones under 80 bytes). To see where the time goes, the runner splits every
+hop of the measured round (a host fetching a proof from one announcer) into three legs:
+
+- **announcement**: from the server holding the proof until the host hears it announce;
+- **request**: from the host sending its fetch until the server reads it;
+- **transfer**: from then until the whole proof has arrived.
+
+A host fetches from the first announcer at once, so there is no wait between the announcement
+and the request. Proofs take 3.1 hops on average, 4 at p90. With
+`-Ddc.proof.pullTransport=waggle_announce` announcements go on a Waggle topic and fetches on a
+stream each; `-Ddc.proof.pullControlUrgency=2` puts announcement and fetch streams ahead of
+proofs on the same connection.
+
+1,000 hosts, four proofs per committee, warm, seed 42, 0-RTT on every stream variant except V1.
+Legs are for hops from regular servers (50 Mbit/s up), mean / p90 in ms:
+
+| | p50 / p95 s | UDP packets / host | announcement | request | transfer | whole hop |
+|---|---|---|---|---|---|---|
+| Waggle topics | 1.74 / 2.53 | 28,900 | 157 / 263 | 233 / 465 | 1,361 / 2,611 | 1,751 / 3,105 |
+| stream per request, V1 | 2.44 / 3.40 | 48,500 | 455 / 747 | 535 / 868 | 1,157 / 2,416 | 2,150 / 3,732 |
+| stream per request | 1.88 / 2.89 | 53,800 | 158 / 264 | 229 / 441 | 1,703 / 3,430 | 2,092 / 3,893 |
+| announcements on Waggle, fetches on streams | 1.92 / 2.92 | 30,200 | 167 / 273 | 237 / 492 | 1,621 / 3,327 | 2,025 / 3,807 |
+| stream per request, proofs one after another | 1.74 / 2.56 | 48,400 | 154 / 252 | 435 / 1,187 | 1,197 / 2,347 | 1,787 / 3,223 |
+| same, announcements on Waggle | 1.79 / 2.61 | 29,000 | 164 / 272 | 430 / 1,189 | 1,171 / 2,319 | 1,768 / 3,218 |
+| proofs one after another, control urgency 2 | 1.78 / 2.61 | 53,300 | 158 / 264 | 216 / 380 | 1,468 / 2,840 | 1,842 / 3,310 |
+| same, announcements on Waggle | 1.77 / 2.55 | 28,800 | 166 / 273 | 228 / 436 | 1,327 / 2,543 | 1,721 / 3,030 |
+
+- **V1 costs a round trip on two legs.** Announcements and requests each arrive about 300 ms
+  later than with 0-RTT, one round trip in our model.
+- **With 0-RTT, announcements and requests arrive as fast as on Waggle.** Only the transfer is
+  slower: 340 ms on average and 0.8 s at p90 from regular servers, 30 ms from supernodes.
+- **The extra packets cost nothing.** They come from the announcement streams (a stream opened,
+  echoed, answered and closed per announcement, 2,177 per host). With announcements on Waggle the
+  packets are back at Waggle's count, but the time stays where it was (1.92 / 2.92 s).
+- **The cause is how quiche schedules streams.** Each answer is a stream of its own, and quiche
+  sends streams of the same urgency on a connection in turns. When a host fetches several proofs
+  from the same server, they interleave, and each arrives when nearly all of them have. A host
+  passes a proof on only once it holds all of it, so every hop pays. Waggle sends the proofs for
+  a peer one after another on the data topic's stream.
+- **Serving proofs one after another closes the gap.** Non-incremental proof streams
+  (`-Ddc.proof.pullSequential=true`) bring a stream per request to 1.74 / 2.56 s, level with
+  Waggle. quiche then sends every non-incremental stream before any incremental one, so fetches
+  wait behind proofs (request p90 1.19 s instead of 0.47). Raising the control streams' urgency
+  only moves that wait from the request leg to the transfer: the hop takes the same time, and the
+  server's uplink is the queue either way.
+- **What is left is noise.** Waggle topics on the same configuration gave 1.75 / 2.45 s in an
+  earlier run and 1.74 / 2.53 s here; all variants that send proofs one after another land within
+  that spread.
+
+So a stream per request is as fast as long-lived Waggle streams once it negotiates in 0-RTT and
+serves the proofs for one peer one after another. Whether quinn, which Kamil's runs use, also
+sends same-priority streams in turns, we have not checked; if it does, his stream per request
+pays the same cost. Announcements on a stream each and fetches on Waggle topics (`stream_announce`)
+failed fetches and received duplicates (p50 3.16 s); we left that variant out.
 
 ### Latency explains the rest
 
@@ -552,7 +608,10 @@ totals and congestion-window samples in each host's log.
 `-Ddc.proof.mode=gossip` for the gossip side; leave out `alignAnnounce` and `queueLimit` for the
 first run's Waggle and `warmup` for a cold network; `-Ddc.proof.d=4 -Ddc.proof.dLow=3 -Ddc.proof.dHigh=6` for mesh 4 and
 `-Ddc.proof.superProducers=1.0` for supernode producers only, `-Ddc.proof.mode=pull` for announce and pull
-(`-Ddc.proof.pullTransport=streams -Dlibp2p.quic.initialMaxStreams=256` for a stream per request),
+(`-Ddc.proof.pullTransport=streams -Dlibp2p.quic.initialMaxStreams=256` for a stream per request,
+`waggle_announce` or `stream_announce` to split announcements and fetches between the two,
+`-Ddc.proof.pullSequential=true` to serve proofs one after another, `-Ddc.proof.pullControlUrgency=2`
+to put control streams ahead of proofs; pull mode always prints the per-hop legs),
 `-Ddc.latencyScale=0.42` or `-Ddc.proof.latency=leansim` for leansim's latencies, `-Dlibp2p.multistream.lazy=true` for 0-RTT negotiation,
 `-Dlibp2p.p2pservice.ignoreWritability=true` for gossip that writes every forward at once. The other switches are in the runner's KDoc.
 A 1,000-host run takes 1-13 minutes on the Mac Studio, the first run's Waggle up to 26, and peaks
