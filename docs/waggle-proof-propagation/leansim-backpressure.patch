@@ -1,0 +1,659 @@
+diff --git a/patch/libp2p-gossipsub/src/behaviour.rs b/patch/libp2p-gossipsub/src/behaviour.rs
+index df11a50..d3be0b7 100644
+--- a/patch/libp2p-gossipsub/src/behaviour.rs
++++ b/patch/libp2p-gossipsub/src/behaviour.rs
+@@ -1386,12 +1386,13 @@ where
+ 
+         let mut iwant_ids = HashSet::new();
+ 
++        let all_announcers = self.config.iwant_all_announcers();
+         let want_message = |id: &MessageId| {
+             if self.duplicate_cache.contains(id) {
+                 return false;
+             }
+ 
+-            if self.pending_iwant_msgs.contains(id) {
++            if !all_announcers && self.pending_iwant_msgs.contains(id) {
+                 return false;
+             }
+ 
+@@ -2160,8 +2161,13 @@ where
+                             .backoffs
+                             .is_backoff_with_slack(topic_hash, propagation_source)
+                     {
++                        let graft_below = if self.config.subscription_graft_to_mesh_n() {
++                            self.config.mesh_n()
++                        } else {
++                            self.config.mesh_n_low()
++                        };
+                         if let Some(peers) = self.mesh.get_mut(topic_hash) {
+-                            if peers.len() < self.config.mesh_n_low()
++                            if peers.len() < graft_below
+                                 && peers.insert(*propagation_source)
+                             {
+                                 tracing::debug!(
+diff --git a/patch/libp2p-gossipsub/src/config.rs b/patch/libp2p-gossipsub/src/config.rs
+index bfc0ef2..983bd00 100644
+--- a/patch/libp2p-gossipsub/src/config.rs
++++ b/patch/libp2p-gossipsub/src/config.rs
+@@ -94,6 +94,8 @@ pub struct Config {
+     max_ihave_length: usize,
+     max_ihave_messages: usize,
+     idontwant_message_size_threshold: usize,
++    iwant_all_announcers: bool,
++    subscription_graft_to_mesh_n: bool,
+     iwant_followup_time: Duration,
+     published_message_ids_cache_time: Duration,
+ }
+@@ -342,6 +344,19 @@ impl Config {
+         self.idontwant_message_size_threshold
+     }
+ 
++    /// Ask every peer that advertises an unseen message for it (leansim experiment), instead of
++    /// one peer per message per heartbeat. jvm-libp2p asks every announcer by default.
++    pub fn iwant_all_announcers(&self) -> bool {
++        self.iwant_all_announcers
++    }
++
++    /// Graft a newly subscribed peer while the mesh has fewer than `mesh_n` peers (leansim
++    /// experiment), instead of fewer than `mesh_n_low`. A node that subscribes before it has
++    /// peers otherwise stops grafting at `mesh_n_low`, and the heartbeat tops up only below it.
++    pub fn subscription_graft_to_mesh_n(&self) -> bool {
++        self.subscription_graft_to_mesh_n
++    }
++
+     /// Time to wait for a message requested through IWANT following an IHAVE advertisement.
+     /// If the message is not received within this window, a broken promise is declared and
+     /// the router may apply behavioural penalties. The default is 3 seconds.
+@@ -424,6 +439,8 @@ impl Default for ConfigBuilder {
+                 max_ihave_length: 5000,
+                 max_ihave_messages: 10,
+                 idontwant_message_size_threshold: 0,
++                iwant_all_announcers: false,
++                subscription_graft_to_mesh_n: false,
+                 iwant_followup_time: Duration::from_secs(3),
+                 published_message_ids_cache_time: Duration::from_secs(10),
+             },
+@@ -758,6 +775,18 @@ impl ConfigBuilder {
+         self
+     }
+ 
++    /// Ask every announcer of an unseen message for it; see [`Config::iwant_all_announcers`].
++    pub fn iwant_all_announcers(&mut self, all: bool) -> &mut Self {
++        self.config.iwant_all_announcers = all;
++        self
++    }
++
++    /// See [`Config::subscription_graft_to_mesh_n`].
++    pub fn subscription_graft_to_mesh_n(&mut self, to_mesh_n: bool) -> &mut Self {
++        self.config.subscription_graft_to_mesh_n = to_mesh_n;
++        self
++    }
++
+     /// By default, gossipsub will reject messages that are sent to us that has the same message
+     /// source as we have specified locally. Enabling this, allows these messages and prevents
+     /// penalizing the peer that sent us the message. Default is false.
+diff --git a/patch/libp2p-gossipsub/src/handler.rs b/patch/libp2p-gossipsub/src/handler.rs
+index 6c5cb33..85a6b8b 100644
+--- a/patch/libp2p-gossipsub/src/handler.rs
++++ b/patch/libp2p-gossipsub/src/handler.rs
+@@ -32,7 +32,7 @@ use libp2p_swarm::handler::{
+     FullyNegotiatedInbound, FullyNegotiatedOutbound, StreamUpgradeError, SubstreamProtocol,
+ };
+ use libp2p_swarm::Stream;
+-use smallvec::SmallVec;
++use std::collections::VecDeque;
+ use std::{
+     io,
+     pin::Pin,
+@@ -105,8 +105,12 @@ pub struct EnabledHandler {
+     /// The single long-lived inbound substream.
+     inbound_substream: Option<InboundSubstreamState>,
+ 
+-    /// Queue of values that we want to send to the remote, forwards with their ids.
+-    send_queue: SmallVec<[(Option<MessageId>, Frame); 16]>,
++    /// Messages other than forwards (control, own publishes, IWANT replies), sent first, in order.
++    priority_queue: VecDeque<Frame>,
++
++    /// Forwards waiting to be written, in order, with their ids so that an IDONTWANT from the
++    /// peer can remove them. They wait here while the transport applies back-pressure.
++    forward_queue: VecDeque<(MessageId, Frame)>,
+ 
+     /// Flag indicating that an outbound substream is being established to prevent duplicate
+     /// requests.
+@@ -178,7 +182,8 @@ impl Handler {
+             outbound_substream_establishing: false,
+             outbound_substream_attempts: 0,
+             inbound_substream_attempts: 0,
+-            send_queue: SmallVec::new(),
++            priority_queue: VecDeque::new(),
++            forward_queue: VecDeque::new(),
+             peer_kind: None,
+             peer_kind_sent: false,
+             last_io_activity: Instant::now(),
+@@ -243,7 +248,7 @@ impl EnabledHandler {
+         }
+ 
+         // determine if we need to create the outbound stream
+-        if !self.send_queue.is_empty()
++        if !(self.priority_queue.is_empty() && self.forward_queue.is_empty())
+             && self.outbound_substream.is_none()
+             && !self.outbound_substream_establishing
+         {
+@@ -261,8 +266,11 @@ impl EnabledHandler {
+             ) {
+                 // outbound idle state
+                 Some(OutboundSubstreamState::WaitingOutput(substream)) => {
+-                    if let Some((_, message)) = self.send_queue.pop() {
+-                        self.send_queue.shrink_to_fit();
++                    let next = self
++                        .priority_queue
++                        .pop_front()
++                        .or_else(|| self.forward_queue.pop_front().map(|(_, frame)| frame));
++                    if let Some(message) = next {
+                         self.outbound_substream =
+                             Some(OutboundSubstreamState::PendingSend(substream, message));
+                         continue;
+@@ -409,16 +417,14 @@ impl ConnectionHandler for Handler {
+     fn on_behaviour_event(&mut self, message: HandlerIn) {
+         match self {
+             Handler::Enabled(handler) => match message {
+-                HandlerIn::Message(m) => handler.send_queue.push((None, encode_frame(m))),
++                HandlerIn::Message(m) => handler.priority_queue.push_back(encode_frame(m)),
+                 HandlerIn::Forward { id, rpc } => {
+-                    handler.send_queue.push((Some(id), encode_frame(rpc)))
++                    handler.forward_queue.push_back((id, encode_frame(rpc)))
+                 }
+                 HandlerIn::DontSend(id) => {
+-                    let before = handler.send_queue.len();
+-                    handler
+-                        .send_queue
+-                        .retain(|(queued, _)| queued.as_ref() != Some(&id));
+-                    let dropped = (before - handler.send_queue.len()) as u64;
++                    let before = handler.forward_queue.len();
++                    handler.forward_queue.retain(|(queued, _)| queued != &id);
++                    let dropped = (before - handler.forward_queue.len()) as u64;
+                     QUEUED_FORWARDS_DROPPED.fetch_add(dropped, std::sync::atomic::Ordering::Relaxed);
+                 }
+                 HandlerIn::JoinedMesh => {
+diff --git a/patch/libp2p-quic/src/config.rs b/patch/libp2p-quic/src/config.rs
+index 2456ed3..6a87a36 100644
+--- a/patch/libp2p-quic/src/config.rs
++++ b/patch/libp2p-quic/src/config.rs
+@@ -22,7 +22,22 @@ use quinn::{
+     crypto::rustls::{QuicClientConfig, QuicServerConfig},
+     MtuDiscoveryConfig, VarInt,
+ };
+-use std::{sync::Arc, time::Duration};
++use std::{
++    sync::{
++        atomic::{AtomicU64, Ordering},
++        Arc,
++    },
++    time::Duration,
++};
++
++/// 0 = quinn's default initial congestion window.
++static INITIAL_WINDOW: AtomicU64 = AtomicU64::new(0);
++
++/// Sets the CUBIC initial congestion window, in bytes, for transports built after this call;
++/// `None` restores quinn's default (10 packets of 1,200 bytes).
++pub fn set_initial_window(bytes: Option<u64>) {
++    INITIAL_WINDOW.store(bytes.unwrap_or(0), Ordering::Relaxed);
++}
+ 
+ /// Config for the transport.
+ #[derive(Clone)]
+@@ -148,6 +163,12 @@ impl From<Config> for QuinnConfig {
+         transport.stream_receive_window(max_stream_data.into());
+         transport.receive_window(max_connection_data.into());
+         transport.mtu_discovery_config(mtu_discovery_config);
++        let initial_window = INITIAL_WINDOW.load(Ordering::Relaxed);
++        if initial_window > 0 {
++            let mut cubic = quinn::congestion::CubicConfig::default();
++            cubic.initial_window(initial_window);
++            transport.congestion_controller_factory(Arc::new(cubic));
++        }
+         let transport = Arc::new(transport);
+ 
+         let mut server_config = quinn::ServerConfig::with_crypto(server_tls_config);
+diff --git a/patch/libp2p-quic/src/connection.rs b/patch/libp2p-quic/src/connection.rs
+index 783258a..499f7dc 100644
+--- a/patch/libp2p-quic/src/connection.rs
++++ b/patch/libp2p-quic/src/connection.rs
+@@ -19,10 +19,12 @@
+ // DEALINGS IN THE SOFTWARE.
+ 
+ mod connecting;
++mod stats;
+ mod stream;
+ 
+ pub use connecting::Connecting;
+-pub use stream::Stream;
++pub use stats::{quic_paths, quic_totals, QuicPath, QuicTotals};
++pub use stream::{set_send_window_headroom, Stream};
+ 
+ use crate::{ConnectionError, Error};
+ 
+@@ -55,6 +57,7 @@ impl Connection {
+     /// This function assumes that the [`quinn::Connection`] is completely fresh and none of
+     /// its methods has ever been called. Failure to comply might lead to logic errors and panics.
+     fn new(connection: quinn::Connection) -> Self {
++        stats::register(&connection);
+         Self {
+             connection,
+             incoming: None,
+@@ -64,6 +67,12 @@ impl Connection {
+     }
+ }
+ 
++impl Drop for Connection {
++    fn drop(&mut self) {
++        stats::unregister(&self.connection);
++    }
++}
++
+ impl StreamMuxer for Connection {
+     type Substream = Stream;
+     type Error = Error;
+@@ -81,7 +90,7 @@ impl StreamMuxer for Connection {
+ 
+         let (send, recv) = futures::ready!(incoming.poll_unpin(cx)).map_err(ConnectionError)?;
+         this.incoming.take();
+-        let stream = Stream::new(send, recv);
++        let stream = Stream::new(send, recv, this.connection.clone());
+         Poll::Ready(Ok(stream))
+     }
+ 
+@@ -98,7 +107,7 @@ impl StreamMuxer for Connection {
+ 
+         let (send, recv) = futures::ready!(outgoing.poll_unpin(cx)).map_err(ConnectionError)?;
+         this.outgoing.take();
+-        let stream = Stream::new(send, recv);
++        let stream = Stream::new(send, recv, this.connection.clone());
+         Poll::Ready(Ok(stream))
+     }
+ 
+diff --git a/patch/libp2p-quic/src/connection/stream.rs b/patch/libp2p-quic/src/connection/stream.rs
+index fe3ebb0..958cf9c 100644
+--- a/patch/libp2p-quic/src/connection/stream.rs
++++ b/patch/libp2p-quic/src/connection/stream.rs
+@@ -25,26 +25,64 @@ use std::{
+     task::{Context, Poll},
+ };
+ 
++use std::sync::atomic::{AtomicU64, Ordering};
++
+ use futures::{AsyncRead, AsyncWrite};
+ 
++/// `u64::MAX` = off: the connection keeps quinn's configured send window.
++static SEND_WINDOW_HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
++
++/// Caps each connection's unacknowledged stream data (sent but not acked, plus written but not yet
++/// sent) at the congestion window plus `headroom` bytes, or restores quinn's configured window
++/// (`None`).
++///
++/// quinn otherwise accepts writes up to its stream and connection windows, megabytes per peer, so
++/// a writer above it never sees back-pressure: everything it writes sits in quinn's buffers, where
++/// it can no longer be cancelled. With the cap a stream is writable only while the congestion
++/// window has room, which is how quiche reports stream capacity.
++pub fn set_send_window_headroom(headroom: Option<u64>) {
++    SEND_WINDOW_HEADROOM.store(headroom.unwrap_or(u64::MAX), Ordering::Relaxed);
++}
++
+ /// A single stream on a connection
+ pub struct Stream {
+     /// A send part of the stream
+     send: quinn::SendStream,
+     /// A receive part of the stream
+     recv: quinn::RecvStream,
++    /// The connection, to size its send window from the congestion window before each write.
++    connection: quinn::Connection,
+     /// Whether the stream is closed or not
+     close_result: Option<Result<(), io::ErrorKind>>,
+ }
+ 
+ impl Stream {
+-    pub(super) fn new(send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
++    pub(super) fn new(
++        send: quinn::SendStream,
++        recv: quinn::RecvStream,
++        connection: quinn::Connection,
++    ) -> Self {
+         Self {
+             send,
+             recv,
++            connection,
+             close_result: None,
+         }
+     }
++
++    /// Sets the connection's send window to the current congestion window plus the headroom.
++    ///
++    /// A write blocked by the window is woken by quinn once acknowledgements bring the
++    /// unacknowledged data below the window set here; the retried write then reads the
++    /// congestion window again, so the window follows it with one write's delay.
++    fn follow_congestion_window(&self) {
++        let headroom = SEND_WINDOW_HEADROOM.load(Ordering::Relaxed);
++        if headroom == u64::MAX {
++            return;
++        }
++        let cwnd = self.connection.congestion_state().window();
++        self.connection.set_send_window(cwnd.saturating_add(headroom));
++    }
+ }
+ 
+ impl AsyncRead for Stream {
+@@ -68,6 +106,7 @@ impl AsyncWrite for Stream {
+         cx: &mut Context,
+         buf: &[u8],
+     ) -> Poll<io::Result<usize>> {
++        self.follow_congestion_window();
+         // If the writer offered the `Bytes` that `buf` belongs to, quinn keeps a reference to it
+         // until the data is acknowledged instead of copying it.
+         if let Some(chunk) = zero_copy_write::take(buf) {
+diff --git a/patch/libp2p-quic/src/lib.rs b/patch/libp2p-quic/src/lib.rs
+index 7ae649b..295790d 100644
+--- a/patch/libp2p-quic/src/lib.rs
++++ b/patch/libp2p-quic/src/lib.rs
+@@ -65,8 +65,11 @@ mod transport;
+ 
+ use std::net::SocketAddr;
+ 
+-pub use config::Config;
+-pub use connection::{Connecting, Connection, Stream};
++pub use config::{set_initial_window, Config};
++pub use connection::{
++    quic_paths, quic_totals, set_send_window_headroom, Connecting, Connection, QuicPath,
++    QuicTotals, Stream,
++};
+ 
+ #[cfg(feature = "async-std")]
+ pub use provider::async_std;
+diff --git a/scripts/subnet-proof-campaign.py b/scripts/subnet-proof-campaign.py
+index 1756ea0..b1f3b17 100644
+--- a/scripts/subnet-proof-campaign.py
++++ b/scripts/subnet-proof-campaign.py
+@@ -41,6 +41,14 @@ def make_case(args, seed, copies):
+         exp.update(gossipsub_heartbeat_interval_ms=args.heartbeat_ms)
+     if getattr(args, "no_ihave", False):
+         exp.update(gossipsub_gossip=False)
++    if getattr(args, "quic_headroom", None) is not None:
++        exp.update(quic_send_window_headroom_bytes=args.quic_headroom)
++    if getattr(args, "quic_initial_window", None) is not None:
++        exp.update(quic_initial_window_bytes=args.quic_initial_window)
++    if getattr(args, "graft_to_d", False):
++        exp.update(gossipsub_subscription_graft_to_mesh_n=True)
++    if getattr(args, "iwant_all", False):
++        exp.update(gossipsub_iwant_all_announcers=True)
+     return case
+ 
+ 
+@@ -196,6 +204,8 @@ def read_events(path, rounds):
+             node = event["node_id"]
+             assert node == int(stdout.parent.name.removeprefix("node-"))
+             kind = event["event"]
++            if kind == "quic_paths":
++                continue
+             if kind == "proof_traffic":
+                 release, completion, traffic = out[event.get("round", 0)]
+                 assert node not in traffic
+@@ -289,6 +299,13 @@ def build_parser():
+     parser.add_argument("--supernode-fraction", type=float, default=0.05)
+     parser.add_argument("--super-producers", type=float, help="Share of producers drawn from supernodes (synthetic network)")
+     parser.add_argument("--heartbeat-ms", type=int, help="Override the GossipSub heartbeat")
++    parser.add_argument("--quic-headroom", type=int,
++                        help="Cap QUIC unacked data at cwnd plus this many bytes (back-pressure for gossipsub)")
++    parser.add_argument("--quic-initial-window", type=int, help="QUIC CUBIC initial window in bytes")
++    parser.add_argument("--graft-to-d", action="store_true",
++                        help="Graft newly subscribed peers until the mesh reaches D, not D_low")
++    parser.add_argument("--iwant-all", action="store_true",
++                        help="Ask every IHAVE announcer of an unseen message (jvm-libp2p behaviour)")
+     parser.add_argument("--no-ihave", action="store_true", help="No heartbeat IHAVE gossip")
+     parser.add_argument("--proof-bytes", type=int, default=200_000)
+     parser.add_argument("--chunks", type=int, default=16)
+diff --git a/src/config/experiment.rs b/src/config/experiment.rs
+index c70e6f7..479e800 100644
+--- a/src/config/experiment.rs
++++ b/src/config/experiment.rs
+@@ -172,6 +172,26 @@ pub struct ExperimentConfig {
+     #[serde(default)]
+     pub gossipsub_idontwant_threshold_bytes: usize,
+ 
++    /// Caps each QUIC connection's unacknowledged data at the congestion window plus this many
++    /// bytes, so writers see back-pressure and gossipsub forwards wait in gossipsub's queue,
++    /// where IDONTWANT can still cancel them. Unset = quinn's configured windows (megabytes).
++    #[serde(default)]
++    pub quic_send_window_headroom_bytes: Option<u64>,
++
++    /// Ask every peer that advertises an unseen proof for it (as jvm-libp2p does), instead of
++    /// one peer per message per heartbeat.
++    #[serde(default)]
++    pub gossipsub_iwant_all_announcers: bool,
++
++    /// QUIC CUBIC initial congestion window in bytes; unset = quinn default (12,000).
++    #[serde(default)]
++    pub quic_initial_window_bytes: Option<u64>,
++
++    /// Graft newly subscribed peers until the mesh has `gossipsub_mesh_n` peers, not just
++    /// `gossipsub_mesh_n_low` (rust-libp2p's rule).
++    #[serde(default)]
++    pub gossipsub_subscription_graft_to_mesh_n: bool,
++
+     /// Per-hop signature sync over each subnet's gossipsub mesh.
+     #[serde(default)]
+     pub signature_sync: SignatureSync,
+diff --git a/src/network/swarm.rs b/src/network/swarm.rs
+index 0a0ebaa..92b3797 100644
+--- a/src/network/swarm.rs
++++ b/src/network/swarm.rs
+@@ -430,6 +430,8 @@ pub(crate) fn gossipsub_config(config: &ExperimentConfig) -> Result<gossipsub::C
+         .heartbeat_initial_delay(Duration::from_millis(config.heartbeat_initial_delay_ms()))
+         .flood_publish(config.gossipsub_flood_publish)
+         .idontwant_message_size_threshold(config.gossipsub_idontwant_threshold_bytes)
++        .iwant_all_announcers(config.gossipsub_iwant_all_announcers)
++        .subscription_graft_to_mesh_n(config.gossipsub_subscription_graft_to_mesh_n)
+         .max_transmit_size(2 * 1024 * 1024) // 2 MiB for large proof messages
+         .validate_messages()
+         .build()
+diff --git a/src/node/subnet_proof_run.rs b/src/node/subnet_proof_run.rs
+index d194235..4439728 100644
+--- a/src/node/subnet_proof_run.rs
++++ b/src/node/subnet_proof_run.rs
+@@ -95,6 +95,15 @@ impl Settings {
+             .map(|round| self.round_start(round) - self.commitment_lead_ms)
+             .collect()
+     }
++
++    /// Moments to log every connection's congestion window and loss (diagnostic): a few offsets
++    /// after each round's start, ending before the next round.
++    fn path_sample_times(&self) -> Vec<u64> {
++        const OFFSETS_MS: [u64; 7] = [0, 250, 500, 1000, 2000, 3000, 6000];
++        (0..self.rounds)
++            .flat_map(|round| OFFSETS_MS.map(|offset| self.round_start(round) + offset))
++            .collect()
++    }
+ }
+ 
+ fn release_schedule(settings: &Settings, node_id: u32) -> BTreeSet<(u64, ProofKey)> {
+@@ -133,15 +142,30 @@ fn counters(run: &Run<'_>, swarm: &ProofSwarm) -> Result<serde_json::Value> {
+         seacast_stats = serde_json::to_value(&stats)?;
+         seacast_stats["mesh_at_end"] = seacast.mesh_size().into();
+     }
++    let q = libp2p::quic::quic_totals();
++    let quic = serde_json::json!({"udp_tx_datagrams": q.udp_tx_datagrams, "udp_tx_bytes": q.udp_tx_bytes,
++        "udp_rx_datagrams": q.udp_rx_datagrams, "udp_rx_bytes": q.udp_rx_bytes, "sent_packets": q.sent_packets,
++        "lost_packets": q.lost_packets, "lost_bytes": q.lost_bytes, "congestion_events": q.congestion_events,
++        "connections": q.connections, "cwnd_sum": q.cwnd_sum, "cwnd_max": q.cwnd_max, "rtt_us_sum": q.rtt_us_sum});
+     Ok(
+         serde_json::json!({"bytes": bytes.shared_bytes + bytes.copied_bytes,
+-        "chunks_unsigned": signatures[0], "chunks_signed": signatures[1], "seacast": seacast_stats, "gossip": gossip}),
++        "chunks_unsigned": signatures[0], "chunks_signed": signatures[1], "seacast": seacast_stats, "gossip": gossip,
++        "quic": quic}),
+     )
+ }
+ 
+ /// `after - before` for counters; gauges (mesh sizes) keep their `after` value.
+ fn difference(after: &serde_json::Value, before: &serde_json::Value) -> serde_json::Value {
+-    const GAUGES: [&str; 4] = ["max_mesh", "min_mesh_at_release", "mesh_at_end", "mesh"];
++    const GAUGES: [&str; 8] = [
++        "max_mesh",
++        "min_mesh_at_release",
++        "mesh_at_end",
++        "mesh",
++        "connections",
++        "cwnd_sum",
++        "cwnd_max",
++        "rtt_us_sum",
++    ];
+     match (after, before) {
+         (serde_json::Value::Object(a), serde_json::Value::Object(b)) => a
+             .iter()
+@@ -442,6 +466,8 @@ pub(super) fn prepare(key: ProofKey, config: &ExperimentConfig) -> Vec<u8> {
+ async fn run_async(cfg: &NodeConfig, settings: &Settings) -> Result<()> {
+     let start = Instant::now();
+     let experiment = &cfg.experiment;
++    libp2p::quic::set_send_window_headroom(experiment.quic_send_window_headroom_bytes);
++    libp2p::quic::set_initial_window(experiment.quic_initial_window_bytes);
+     let key = node_keypair(cfg.node_id);
+     let waggle_topic = format!("/leansim/{}/subnet-proof-waggle/1", experiment.run_id).into_bytes();
+     let roster: Vec<ProofKey> = settings.roster().into_iter().map(|(_, key)| key).collect();
+@@ -551,6 +577,7 @@ async fn run_async(cfg: &NodeConfig, settings: &Settings) -> Result<()> {
+     let timeout = experiment.run_timeout_secs * 1000;
+     // One snapshot of the counters at the start of each round's traffic count.
+     let mut marks: VecDeque<u64> = settings.marks().into();
++    let mut path_samples: VecDeque<u64> = settings.path_sample_times().into();
+     let mut snapshots = Vec::new();
+     let mut drive = interval_at(start + Duration::from_millis(marks[0]), DRIVE_INTERVAL);
+     drive.set_missed_tick_behavior(MissedTickBehavior::Skip);
+@@ -558,6 +585,7 @@ async fn run_async(cfg: &NodeConfig, settings: &Settings) -> Result<()> {
+     loop {
+         let due = releases.first().map_or(timeout, |k| k.0);
+         let due = marks.front().map_or(due, |&mark| due.min(mark));
++        let due = path_samples.front().map_or(due, |&at| due.min(at));
+         tokio::select! {
+             biased;
+             _ = sleep_until(start + Duration::from_millis(due)) => {
+@@ -565,6 +593,15 @@ async fn run_async(cfg: &NodeConfig, settings: &Settings) -> Result<()> {
+                     marks.pop_front();
+                     snapshots.push(counters(&run, &swarm)?);
+                 }
++                if path_samples.front() == Some(&due) {
++                    path_samples.pop_front();
++                    let paths: Vec<[u64; 4]> = libp2p::quic::quic_paths()
++                        .into_iter()
++                        .map(|p| [p.cwnd, p.rtt_us, p.lost_packets, p.sent_packets])
++                        .collect();
++                    log(serde_json::json!({"event": "quic_paths", "node_id": cfg.node_id,
++                        "ms": due, "paths": paths}));
++                }
+                 if due == timeout { break; }
+                 while releases.first().is_some_and(|k| k.0 == due) {
+                     let (_, key) = releases.pop_first().expect("due release");
+diff --git a/patch/libp2p-quic/src/connection/stats.rs b/patch/libp2p-quic/src/connection/stats.rs
+new file mode 100644
+index 0000000..5660c84
+--- /dev/null
++++ b/patch/libp2p-quic/src/connection/stats.rs
+@@ -0,0 +1,101 @@
++//! Process-wide QUIC path statistics, summed over all connections (leansim instrumentation).
++
++use std::collections::HashMap;
++use std::sync::Mutex;
++
++/// Path and UDP counters summed over connections, plus a few gauges over the open ones.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct QuicTotals {
++    pub udp_tx_datagrams: u64,
++    pub udp_tx_bytes: u64,
++    pub udp_rx_datagrams: u64,
++    pub udp_rx_bytes: u64,
++    pub sent_packets: u64,
++    pub lost_packets: u64,
++    pub lost_bytes: u64,
++    pub congestion_events: u64,
++    /// Gauges over the connections open now.
++    pub connections: u64,
++    pub cwnd_sum: u64,
++    pub cwnd_max: u64,
++    pub rtt_us_sum: u64,
++}
++
++#[derive(Default)]
++struct Registry {
++    open: HashMap<usize, quinn::Connection>,
++    closed: QuicTotals,
++}
++
++static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
++
++fn add_counters(totals: &mut QuicTotals, stats: &quinn::ConnectionStats) {
++    totals.udp_tx_datagrams += stats.udp_tx.datagrams;
++    totals.udp_tx_bytes += stats.udp_tx.bytes;
++    totals.udp_rx_datagrams += stats.udp_rx.datagrams;
++    totals.udp_rx_bytes += stats.udp_rx.bytes;
++    totals.sent_packets += stats.path.sent_packets;
++    totals.lost_packets += stats.path.lost_packets;
++    totals.lost_bytes += stats.path.lost_bytes;
++    totals.congestion_events += stats.path.congestion_events;
++}
++
++pub(super) fn register(connection: &quinn::Connection) {
++    let mut registry = REGISTRY.lock().unwrap();
++    registry
++        .get_or_insert_with(Default::default)
++        .open
++        .insert(connection.stable_id(), connection.clone());
++}
++
++pub(super) fn unregister(connection: &quinn::Connection) {
++    let mut registry = REGISTRY.lock().unwrap();
++    let registry = registry.get_or_insert_with(Default::default);
++    if registry.open.remove(&connection.stable_id()).is_some() {
++        add_counters(&mut registry.closed, &connection.stats());
++    }
++}
++
++/// Counters over every connection this process has had, gauges over the open ones.
++pub fn quic_totals() -> QuicTotals {
++    let mut registry = REGISTRY.lock().unwrap();
++    let registry = registry.get_or_insert_with(Default::default);
++    let mut totals = registry.closed;
++    for connection in registry.open.values() {
++        let stats = connection.stats();
++        add_counters(&mut totals, &stats);
++        totals.connections += 1;
++        totals.cwnd_sum += stats.path.cwnd;
++        totals.cwnd_max = totals.cwnd_max.max(stats.path.cwnd);
++        totals.rtt_us_sum += stats.path.rtt.as_micros() as u64;
++    }
++    totals
++}
++
++/// One open connection's path state.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct QuicPath {
++    pub cwnd: u64,
++    pub rtt_us: u64,
++    pub lost_packets: u64,
++    pub sent_packets: u64,
++}
++
++/// The path state of every open connection.
++pub fn quic_paths() -> Vec<QuicPath> {
++    let mut registry = REGISTRY.lock().unwrap();
++    let registry = registry.get_or_insert_with(Default::default);
++    registry
++        .open
++        .values()
++        .map(|connection| {
++            let path = connection.stats().path;
++            QuicPath {
++                cwnd: path.cwnd,
++                rtt_us: path.rtt.as_micros() as u64,
++                lost_packets: path.lost_packets,
++                sent_packets: path.sent_packets,
++            }
++        })
++        .collect()
++}

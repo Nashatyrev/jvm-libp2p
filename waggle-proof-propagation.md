@@ -31,15 +31,21 @@ application-driven Waggle topic. The runner is `DcProofPropagationRunnerTest`.
 - **Announce and pull** of whole proofs, which leads Kamil's updated report, runs on our Waggle at
   1.75 / 2.45 s warm with four proofs per committee and one copy per host: the best p95 we have.
   Kamil's version opens a stream per request; ours done that way is 0.6-0.9 s slower, all of it
-  round trips. Our latency model is 2.4 times his (146 against 61 ms one way); at his latencies
-  the stream version is within 0.15 s of him and the Waggle version 0.25 s ahead. Both sides
-  negotiate every stream in one round trip (multistream-select `V1`); with a 0-RTT negotiation
-  (`-Dlibp2p.multistream.lazy=true`, as rust-libp2p's `V1Lazy`) the stream version gets two
-  thirds of the way back to Waggle.
+  round trips. Both sides negotiate every stream in one round trip (multistream-select `V1`);
+  with a 0-RTT negotiation (`-Dlibp2p.multistream.lazy=true`, as rust-libp2p's `V1Lazy`) the
+  stream version gets two thirds of the way back to Waggle.
+- **Latency**: our six-continent model averages 146 ms one way, the paths of Kamil's Shadow
+  network 70 ms. On leansim's own country latencies our numbers sit at or below his, except his
+  own protocol warm: cold it matches him, warm it gains 0.15 s where his gains 0.7 s, which we
+  cannot yet explain.
 - **Gossip duplicates**: Kamil's gossip sends ~7 copies at every load, ours 4-6. Running his code
   on our network shape shows why: rust-libp2p hands every forward to quinn at once, so IDONTWANT
   never cancels one, while ours waits for the QUIC stream to be writable and drops queued forwards
   when IDONTWANT comes. Without that wait ours sends his 7.
+- **His gossip's tail**: the same back-pressure patched into his rust gossipsub cuts his copies
+  from 6.1 to 2.9 and his p95 by 1.0 s (1,008 hosts). The rest of the gap is mesh size: rust
+  grafts a new subscriber only below D_low, so his meshes average 6.7 peers against our 8.6.
+  With both changed his gossip matches ours (1.36 / 2.38 against 1.33 / 2.15 s).
 
 ## Setup
 
@@ -357,7 +363,10 @@ his announce and pull would be faster still.
 
 Our six-continent model has a mean one-way latency between peers of 146 ms (round trip about
 290 ms); the country-based latencies of Kamil's Shadow runs, measured on a 400-host network his
-code generated, have 61 ms (p90 121 ms). With every latency scaled by 0.42
+code generated, came out at first at 61 ms (p90 121 ms), from a sample of its paths. Measured
+over all paths of two 3,713-host graphs (next section), they are 70 ms, so the scale of 0.42
+used here makes his network somewhat faster than it is (70 ms would be 0.48); the next section,
+on his latencies by country, supersedes these runs. With every latency scaled by 0.42
 (`-Ddc.latencyScale=0.42`), four proofs per committee, seed 42:
 
 | | warm | cold | Kamil warm | Kamil cold |
@@ -366,7 +375,7 @@ code generated, have 61 ms (p90 121 ms). With every latency scaled by 0.42
 | announce and pull, stream per request | 1.59 / 2.42 | 1.88 / 2.73 | 1.43 / 2.03 | 2.12 / 3.28 |
 | gossip, mesh 8 | 1.51 / 2.66 | | 1.67 / 3.17 | 2.31 / 3.73 |
 
-At his latencies our implementation of his protocol lands within 0.15 s of him at the median
+Scaled this way, our implementation of his protocol lands within 0.15 s of him at the median
 (0.4 s at p95, on 1,000 hosts against his 3,713), and on Waggle topics it is 0.25 s faster than
 his. Latency mattered more for announce and pull than for gossip because it pays more round trips
 per hop; this is also why our gossip looked relatively better against it under the default model.
@@ -433,6 +442,103 @@ rest is still queued in quinn's buffers behind 50 Mbit/s uplinks, and so, it see
 first copies. Five of his 1,008 hosts were not ready 8 s after the release. His 1,000-host tail is
 longer than his 3,713-host one (3.17 s), which uses his node map rather than this synthetic network;
 we have one seed.
+
+### Back-pressure in his gossipsub
+
+The vendored gossipsub in leansim already keeps forwards in a per-peer queue with their message
+ids, and drops them from it when the peer's IDONTWANT arrives. It never gets the chance because
+quinn accepts every write: the stream window is 10 MB and the connection window 15 MB.
+[leansim-backpressure.patch](docs/waggle-proof-propagation/leansim-backpressure.patch) (on top of
+the diag patch; leansim branch `backpressure` on the Mac Studio) gates quinn the way quiche gates
+us. Before each write, the libp2p-quic stream sets its connection's send window to the congestion
+window plus a headroom (`quic_send_window_headroom_bytes`, `--quic-headroom` in the campaign
+script). quinn counts sent-but-unacknowledged and written-but-unsent bytes against that window, so a
+write that would overfill the congestion window waits. The gossipsub handler keeps the next forward
+in its queue until then. The patch also replaces the handler's last-in, first-out queue with two
+first-in, first-out ones: everything that is not a forward first, then forwards. That mirrors ours,
+where control parts ride on the next write.
+
+Same 1,008-host network and settings as above, warm, four proofs per committee, p50 / p95 / p99 /
+last:
+
+| | all | supernodes | regular | copies | ready |
+|---|---|---|---|---|---|
+| Kamil's code | 1.51 / 4.25 / 6.38 / 7.44 | 0.84 / 3.44 | 1.60 / 4.32 | 6.1 | 1,003 |
+| with back-pressure, headroom 64 KB | 1.65 / 3.24 / 4.19 / 5.43 | 0.85 / 3.19 | 1.72 / 3.25 | 2.9 | 1,008 |
+| ours, his latencies and gossip settings | 1.33 / 2.15 / 2.65 / 3.21 | 0.78 / 1.49 | 1.42 / 2.25 | 3.8 | |
+
+Per host and proof, with back-pressure: 1.5 forwards skipped because IDONTWANT came before they
+were queued, 2.9 dropped from the queue (0.00 and 0.14 before), 1.9 duplicates received (3.5).
+Regular hosts write 25 MB each instead of 68, supernodes 90 instead of 123. The p95 falls by 1.0 s
+and the p99 by 2.2 s, and every host is ready. The median rises by 0.14 s, all of it on regular
+hosts. A bigger mesh recovers it, as the next section shows.
+
+400 hosts, otherwise the same, varying only what the patch changes:
+
+| 400 hosts, warm | p50 / p95 / last | copies | skipped | dropped from queue |
+|---|---|---|---|---|
+| Kamil's code | 1.53 / 4.30 / 7.56 (396 of 400 ready) | 5.9 | 0.00 | 0.11 |
+| first-in, first-out queue only | 1.43 / 4.38 / 6.08 (395) | 6.0 | 0.05 | 0.10 |
+| back-pressure, headroom 0 | 1.37 / 2.65 / 5.41 | 2.8 | 1.61 | 2.48 |
+| headroom 64 KB | 1.39 / 2.88 / 5.11 | 2.8 | 1.46 | 2.58 |
+| headroom 256 KB | 1.42 / 2.85 / 4.83 | 3.1 | 1.08 | 2.76 |
+
+At 400 hosts the median improves too. The queue order alone changes nothing, since the queue stays
+empty. The headroom matters little between 0 and 256 KB. With back-pressure his gossip sends fewer
+copies than ours (2.8-2.9 against 3.8), but his p95 is still about 1 s longer. Every number here
+comes from one seed.
+
+### What is left of the gap: mesh size
+
+The rest of the gap is mesh size. His hosts average 6.2 mesh peers per topic (6.7 at 1,008 hosts),
+while ours average 8.6. leansim subscribes each node to its topics before it dials anyone. When a
+peer's subscription arrives, rust-libp2p grafts that peer only while the mesh has fewer than D_low
+(4) peers. The heartbeat also tops the mesh up only below D_low. A mesh that starts empty therefore
+fills to D_low, and grows beyond it only when peers graft into it. Ours subscribes after it has
+connected, and joining a topic grafts D (8) peers.
+
+The patch adds a `subscription_graft_to_mesh_n` switch (`--graft-to-d` in the campaign script). With
+it, a new subscriber is grafted while the mesh has fewer than D peers, and his mesh averages 9.2-9.3.
+
+| warm, p50 / p95 | all | supernodes | regular | copies | mesh |
+|---|---|---|---|---|---|
+| 1,008 hosts: Kamil's code | 1.51 / 4.25 | 0.84 / 3.44 | 1.60 / 4.47 | 6.1 | 6.7 |
+| back-pressure | 1.65 / 3.24 | 0.85 / 3.19 | 1.72 / 3.25 | 2.9 | 6.7 |
+| graft to D | 1.56 / 3.05 | 0.62 / 1.86 | 1.68 / 4.13 | 6.7 | 9.2 |
+| back-pressure and graft to D | 1.36 / 2.38 | 0.55 / 1.51 | 1.46 / 2.40 | 3.0 | 9.2 |
+| ours | 1.33 / 2.15-2.22 | 0.78 / 1.47-1.49 | 1.42 / 2.25-2.26 | 3.8-4.2 | 8.6 |
+| 400 hosts: back-pressure | 1.39 / 2.88 | 0.86 / 2.35 | 1.49 / 2.72 | 2.8 | 6.2 |
+| back-pressure and graft to D | 1.27 / 2.36 | 0.54 / 1.41 | 1.39 / 2.42 | 3.0 | 9.3 |
+| ours, two runs | 1.38-1.46 / 2.24-2.42 | | | | 8.6 |
+
+The regular hosts' column comes from his `receivers-round1.csv`, and its tail differs slightly from
+the table above. The ranges for ours come from two runs of the same configuration, which differ by
+up to 0.2 s at p95.
+
+With both changes his gossip matches ours within that spread, and still writes fewer copies (3.0
+against 3.8-4.2). Neither change is enough alone:
+
+* With only the bigger mesh, supernodes get their proofs as fast as ours, but regular hosts drown
+  in the extra forwards (6.7 copies) and their p95 stays at 4.1 s.
+* With only back-pressure, there are too few push paths. A proof that misses a host's mesh waits
+  for an IHAVE and an IWANT round trip.
+
+The bigger mesh also brings back the median that back-pressure alone had cost.
+
+We ruled out the following explanations, all at 400 hosts with back-pressure. The patch also has the
+switches and counters these runs use: `--quic-initial-window`, `--iwant-all`, and per-round quinn
+totals and congestion-window samples in each host's log.
+
+* **Loss.** His connections are not losing more than ours. Shadow blocks a sender's socket instead
+  of dropping at the uplink. His regular hosts lose 0.3% of packets in the measured round (about 80
+  congestion events each), while ours lose about 5.5% at the 100 ms uplink tail drop of our
+  simulator.
+* **The initial window.** quinn's CUBIC starts at 12 KB, and half of his connections still had that
+  window at the end of the round, because most connections carry little. Starting at 41 KB, as
+  ours does (32 packets of 1,280 bytes), gives 1.32 / 2.56 s against 1.39 / 2.88 s. That helps the
+  tail, but by much less than the mesh does. With our window at 10 packets, ours gave 1.28 / 2.07 s.
+* **IWANT policy.** rust-libp2p sends at most one IWANT per message per heartbeat, and ours asks
+  every announcer. Asking every announcer in his code made it worse: 1.43 / 3.05 s, 3.4 copies.
 
 ## Reproduce
 
