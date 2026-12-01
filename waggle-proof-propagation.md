@@ -53,36 +53,40 @@ application-driven Waggle topic. The runner is `DcProofPropagationRunnerTest`.
 
 ## All strategies side by side
 
-Four proofs per committee, 1,000 hosts, seed 42, warm unless marked; seconds from the release to
-ready, p50 / p95. Where a cell has two values, they are repeated runs of the same configuration,
-about 0.1 s apart at p95. "Copies" is bytes written by the protocol over one copy of every proof to
-every host (UDP bytes are 1.13-1.27 times one copy for announce and pull). Kamil's column is his
-report: Shadow, 3,713 hosts, his country latencies. Pieces on Waggle is the leanVM proof broadcast
-EIP draft, since renamed Woof.
+Four proofs per committee, warm unless marked; seconds from the release to ready, p50 / p95. Our
+column is the dc simulator on leansim's country latencies (70 ms one way on average): 1,000 hosts,
+seed 42. Where a cell has two values, they are repeated runs of the same configuration, about 0.1 s
+apart at p95. Kamil's column is his report: Shadow, 3,713 hosts, the same country latencies. Pieces
+on Waggle is the leanVM proof broadcast EIP draft, since renamed Woof. Runs on our six-continent
+model (146 ms) are in the sections below.
 
-| | our six continents (146 ms) | leansim countries (70 ms) | Kamil | copies |
-|---|---|---|---|---|
-| gossip, mesh 8, cold | 2.31 / 3.57 | 1.78 / 2.85 | 2.31 / 3.73 | |
-| gossip, mesh 8 | 1.74 / 2.99 | 1.33 / 2.30 | 1.67 / 3.17 | ours 4.1-4.2, his 6.7 |
-| gossip, mesh 4 | 2.05 / 3.39 | 1.73 / 2.83 | 1.77 / 3.14 | ours 3.8 |
-| his gossip with back-pressure and graft to D (his code, 1,008 hosts) | | 1.36 / 2.38 | | 3.0 |
-| pieces on Waggle (Woof), tuned, cold | 2.84 / 3.24 | 2.28 / 2.72 | | 1.26 |
-| pieces on Waggle (Woof), tuned | 2.69 / 3.19 | 2.17 / 2.70 | 2.43 / 2.87 | ours 1.27, his 1.68-1.81 |
-| announce and pull, stream per request (V1), cold | 2.96 / 4.21 | 2.10 / 3.16 | 2.12 / 3.28 | |
-| announce and pull, stream per request (V1) | 2.44 / 3.40; 2.39 / 3.38 | 1.95 / 2.89 | 1.43 / 2.03 | 1.00 |
-| same, 0-RTT negotiation | 1.88 / 2.89; 1.92 / 2.84 | 1.42 / 2.34; 1.44 / 2.30 | | 1.00 |
-| same, 0-RTT, proofs one after another | 1.74 / 2.56; 1.78 / 2.65 | 1.37 / 2.17 | | 1.00 |
-| announce and pull, Waggle topics, cold | 2.10 / 2.91 | 1.60 / 2.22 | | 1.00 |
-| announce and pull, Waggle topics | 1.74 / 2.53; 1.75 / 2.45 | 1.32 / 1.99; 1.30 / 1.87 | | 1.00 |
-| same, control at urgency 2 | 1.72 / 2.43 | 1.29 / 1.94 | | 1.00 |
+| | our simulator | Kamil's simulator |
+|---|---|---|
+| gossip, mesh 8, cold | 1.78 / 2.85 | 2.31 / 3.73 |
+| gossip, mesh 8 | 1.33 / 2.30 | 1.67 / 3.17 |
+| gossip, mesh 4 | 1.73 / 2.83 | 1.77 / 3.14 |
+| his gossip with back-pressure and graft to D (his code, 1,008 hosts) | 1.36 / 2.38 | |
+| pieces on Waggle (Woof), tuned, cold | 2.28 / 2.72 | |
+| pieces on Waggle (Woof), tuned | 2.17 / 2.70 | 2.43 / 2.87 |
+| announce and pull, stream per request (V1), cold | 2.10 / 3.16 | 2.12 / 3.28 |
+| announce and pull, stream per request (V1) | 1.95 / 2.89 | 1.43 / 2.03 |
+| same, 0-RTT negotiation | 1.42 / 2.34; 1.44 / 2.30 | |
+| same, 0-RTT, proofs one after another | 1.37 / 2.17 | |
+| announce and pull, Waggle topics, cold | 1.60 / 2.22 | |
+| announce and pull, Waggle topics | 1.32 / 1.99; 1.30 / 1.87 | |
+| same, control at urgency 2 | 1.29 / 1.94 | |
 
-- Announce and pull on long-lived Waggle streams has the best p95 on both latency models, with
-  one copy per host; cold it beats every other cold variant, and warm gossip, at p95. Warm gossip
-  matches its median.
-- Of the 0.7 s at the median and 0.9-1.0 s at p95 by which a stream per request (Kamil's design) trails
-  it on our model, 0-RTT negotiation recovers 0.56 / 0.51 s and sending the proofs for one peer
-  one after another 0.14 / 0.33 s. On leansim's latencies 0-RTT is worth less, as it saves round
-  trips, and the stream variant stays 0.2-0.3 s behind at p95.
+Bytes written, over one copy of every proof to every host: announce and pull 1.00 (UDP 1.13-1.27);
+Woof 1.26-1.27 here, 1.68-1.81 in Kamil's report; gossip at mesh 8 4.1-4.2 here, 6.7 in his, at
+mesh 4 3.8; his gossip with back-pressure 3.0.
+
+- Announce and pull on long-lived Waggle streams has the best p95, with one copy per host; cold it
+  beats every other cold variant, and warm gossip, at p95. Warm gossip matches its median.
+- Of the 0.6 s at the median and 0.9-1.0 s at p95 by which a stream per request (Kamil's design)
+  trails it, 0-RTT negotiation recovers 0.5 / 0.55-0.6 s, and sending the proofs for one peer one
+  after another a further 0.05 / 0.15 s. The stream variant stays 0.2-0.3 s behind at p95. On our
+  six-continent model, with twice the round-trip time, 0-RTT is worth about the same and sending
+  in order closes the gap (see below).
 - Pieces on Waggle has the slowest median and changes little with warm-up.
 - In our runs Kamil's own stream per request is slower than in his report when warm; cold they
   agree. Why his gains 0.7 s from warm-up and ours 0.15 s, we cannot explain yet.
