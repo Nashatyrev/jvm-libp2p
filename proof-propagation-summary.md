@@ -5,35 +5,35 @@ Short summary. Details, other loads and the six-continent latency model are in
 
 ## Setup
 
-| | our simulator | Kamil's simulator |
-|---|---|---|
-| engine | jvm-libp2p dc simulator, QUIC via quiche | leansim on Shadow, rust-libp2p, QUIC via quinn |
-| hosts | 1,000 | 3,713 |
-| classes | 18.1% supernodes at 1 Gbit/s; regular 50 up / 100 down Mbit/s | 671 supernodes at 1 Gbit/s; 3,042 regular 50 up / 100 down Mbit/s |
-| connections | ~34 per host | ~33 per host |
-| latency | leansim's 16 countries, 70 ms one way on average (the path latencies of his Shadow graphs) | country to country, routed over ~50 random links per host |
-| load | 16 committees x 4 proofs of 200,000 B, released at once | the same |
-| warm-up | one round of the same load 12 s before | rounds before the measured one |
+| | our simulator                                                                                  | Kamil's simulator                                                            |
+|---|------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------|
+| engine | jvm-libp2p dc simulator, QUIC via quiche                                                       | leansim on Shadow, rust-libp2p, QUIC via quinn                               |
+| hosts | 1,000                                                                                          | 3,713                                                                        |
+| classes | 18.1% supernodes at 1 Gbit/s; regular 50 up / 100 down Mbit/s                                  | 671 supernodes at 1 Gbit/s; 3,042 regular 50 up / 100 down Mbit/s            |
+| connections | ~34 per host                                                                                   | ~33 per host                                                                 |
+| latency | leansim's 16 countries, 70 ms one way on average (the path latencies of Kamil's Shadow graphs) | Almost the same. (country to country, routed over ~50 random links per host) |
+| load | 16 committees x 4 proofs of 200,000 B, released at once                                        | the same                                                                     |
+| warm-up | one round of the same load 12 s before                                                         | rounds before the measured one                                               |
 
 Every row is a warmed-up run. Times are seconds from the release until a host holds a complete
 proof of every committee, p50 / p95. (xN) is the bytes written per host as a multiple of one copy
 of every proof. Our runs use seed 42; repeated runs of one configuration differ by about 0.1 s at
 p95.
 
-| | our simulator | Kamil's simulator |
-|---|---|---|
-| **Gossip** | | |
-| D = 8 | 1.33 / 2.30 (x4.1-4.2) | 1.67 / 3.17 (x6.7) |
-| D = 4 | 1.73 / 2.83 (x3.8) | 1.77 / 3.14 |
-| Rust GossipSub tuned, D = 8 | | 1.36 / 2.38 (x3.0) |
-| **Woof** | | |
-| tuned | 2.17 / 2.70 (x1.27) | 2.43 / 2.87 (x1.68-1.81) |
-| **Announce and pull** | | |
-| stream per request (V1) | 1.95 / 2.89 (x1.00) | 1.43 / 2.03 |
-| same, 0-RTT negotiation | 1.42 / 2.34 (x1.00) | |
-| same, 0-RTT, proofs one after another | 1.37 / 2.17 (x1.00) | |
-| Waggle topics | 1.32 / 1.99 (x1.00) | |
-| same, control at urgency 2 | 1.29 / 1.94 (x1.00) | |
+| | our simulator | Kamil's simulator            |
+|---|---|------------------------------|
+| **Gossip** | |                              |
+| D = 8 | 1.33 / **2.30 (x4.1-4.2)** | 1.67 / 3.17 (x6.7)           |
+| D = 4 | 1.73 / 2.83 (x3.8) | 1.77 / 3.14                  |
+| Rust GossipSub tuned, D = 8 | | 1.36 / 2.38 (x3.0)           |
+| **Woof** | |                              |
+| tuned | 2.17 / 2.70 (x1.27) | 2.43 / **2.87 (x1.68-1.81)** |
+| **Announce and pull** | |                              |
+| stream per request (V1) | 1.95 / 2.89 (x1.00) | 1.43 / **2.03 (x1.00)**      |
+| same, 0-RTT negotiation | 1.42 / 2.34 (x1.00) |                              |
+| same, 0-RTT, proofs one after another | 1.37 / 2.17 (x1.00) |                              |
+| Waggle topics | **1.32 / 1.99 (x1.00)** |                              |
+| same, control at urgency 2 | 1.29 / 1.94 (x1.00) |                              |
 
 ## Rust GossipSub tuned
 
