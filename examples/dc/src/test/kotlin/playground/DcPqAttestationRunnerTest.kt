@@ -59,8 +59,10 @@ import kotlin.time.Duration.Companion.seconds
  *  - `d` (8), `dLow` (3d/4 rounded), `dHigh` (3d/2), `dLazy` (6): gossip mesh degree
  *  - `attackFraction` (unset), `attackIHave` (heartbeat | eager), `attackSeed` (1): withholding attackers
  *  - `vpsSubnets` (2), `homeSubnets` (1), `weakHomeSubnets` (= homeSubnets; the 50/25 tier alone), `slotAttesters` (validators / 32)
- *  - `tierValidators` (unset = `dc.validators` spread evenly over all nodes; otherwise validators per
- *    node for pools, vps, upper-home, mid-home and home, comma separated, e.g. `7393,100,4,2,1`)
+ *  - `tierValidators`: validators per node for pools, vps, upper-home, mid-home and home, comma
+ *    separated, e.g. `7393,100,4,2,1`; `even` spreads `dc.validators` evenly over all nodes. Unset:
+ *    home 1, mid home 2, upper home 4, VPS 100, and the rest of `dc.validators` on the pools
+ *    (7,393 each at 800k)
  */
 @Tag("simulation")
 class DcPqAttestationRunnerTest {
@@ -134,9 +136,17 @@ class DcPqAttestationRunnerTest {
 
         val nodeCount = 1000
         val evenValidators = validatorCount / nodeCount
-        val tierValidators = prop("tierValidators")?.split(',')?.map { it.trim().toInt() }
-            ?.also { require(it.size == 5) { "tierValidators needs 5 values (pools,vps,upper,mid,home), got $it" } }
-            ?: List(5) { evenValidators }
+        val tierValidators = when (val spec = prop("tierValidators")) {
+            "even" -> List(5) { evenValidators }
+            null -> {
+                // Pools hold whatever the 600 VPS (100 each) and the three home tiers (4, 2, 1) leave.
+                val pools = (validatorCount - 600 * 100 - 100 * (4 + 2 + 1)) / 100
+                require(pools > 0) { "dc.validators=$validatorCount leaves no validators for the pools" }
+                listOf(pools, 100, 4, 2, 1)
+            }
+            else -> spec.split(',').map { it.trim().toInt() }
+                .also { require(it.size == 5) { "tierValidators needs 5 values (pools,vps,upper,mid,home), got $it" } }
+        }
         val (poolValidators, vpsValidators, upperValidators, midValidators, homeValidators) = tierValidators
         println(
             "PQ attestations: validators per node pools/vps/upper/mid/home = ${tierValidators.joinToString("/")}, " +
