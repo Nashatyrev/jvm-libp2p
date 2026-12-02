@@ -55,6 +55,8 @@ import kotlin.time.Duration.Companion.seconds
  *  - `finalAtMs` (unset = the subnet aggregates are the end product; set = one merged proof of
  *    `finalKiB` (330) is published then by a pool node)
  *  - `background` (true: block, 1 MiB payload and 21 blobs as in `large network`)
+ *  - `acVotes` (0), `acVoteBytes` (3072), `acVoteAtMs` (3000), `acVoteProtocol` (gossip | pull): available
+ *    chain (goldfish) votes on one global topic, published by random validators
  *  - `blockKiB` (300: a block carrying PQ signatures and proofs, not today's 8 KiB)
  *  - `d` (8), `dLow` (3d/4 rounded), `dHigh` (3d/2), `dLazy` (6): gossip mesh degree
  *  - `attackFraction` (unset), `attackIHave` (heartbeat | eager), `attackSeed` (1): withholding attackers
@@ -79,6 +81,12 @@ class DcPqAttestationRunnerTest {
         val aggregateBytes = (prop("aggregateKiB")?.toInt() ?: 260) * 1024
         val aggregateParts = prop("aggregateParts")?.toInt() ?: 1
         // "seacast": aggregates travel over a SEACAST broadcast next to gossip instead of over gossip.
+        // Available chain (goldfish) votes: a committee voting at the 3 s timeout when no block came.
+        val acVotes = prop("acVotes")?.toInt() ?: 0
+        val acVoteBytes = prop("acVoteBytes")?.toInt() ?: 3072
+        val acVoteAt = (prop("acVoteAtMs")?.toLong() ?: 3000).milliseconds
+        val acVoteProtocol = prop("acVoteProtocol") ?: "gossip"
+        require(acVoteProtocol in setOf("gossip", "pull")) { "acVoteProtocol must be gossip or pull, got $acVoteProtocol" }
         val aggregateProtocol = prop("aggregateProtocol") ?: "gossip"
         require(aggregateProtocol in setOf("gossip", "seacast", "pull")) { "aggregateProtocol must be gossip, seacast or pull, got $aggregateProtocol" }
         val seacast = aggregateProtocol == "seacast"
@@ -87,7 +95,8 @@ class DcPqAttestationRunnerTest {
         // Types announce and pull carries instead of gossip.
         val pullTypes = setOfNotNull(
             DcSlotMessageType.FFG_ATTESTATION.takeIf { voteProtocol == "pull" },
-            DcSlotMessageType.AGGREGATES.takeIf { aggregateProtocol == "pull" }
+            DcSlotMessageType.AGGREGATES.takeIf { aggregateProtocol == "pull" },
+            DcSlotMessageType.GOLDFISH_ATTESTATION.takeIf { acVoteProtocol == "pull" && acVotes > 0 }
         )
         val finalAt = prop("finalAtMs")?.toLong()?.milliseconds
         val finalBytes = (prop("finalKiB")?.toInt() ?: 330) * 1024
@@ -112,7 +121,8 @@ class DcPqAttestationRunnerTest {
                 "(${slotAttesters / subnets} votes, ${slotAttesters / subnets * voteBytes / 1024} KiB per subnet); " +
                 "${subnets * aggregatesPerSubnet} aggregates of ${aggregateBytes / 1024} KiB at $aggregateAt; " +
                 "final proof: ${finalAt?.let { "${finalBytes / 1024} KiB at $it" } ?: "none"}; " +
-                "background=$background" + if (background) " (block ${blockBytes / 1024} KiB)" else ""
+                "background=$background" + (if (background) " (block ${blockBytes / 1024} KiB)" else "") +
+                "; AC votes: " + if (acVotes > 0) "$acVotes of $acVoteBytes B at $acVoteAt by $acVoteProtocol" else "none"
         )
 
         // Mesh degree: eth defaults 8/6/12; a different `d` keeps the same proportions unless overridden.
@@ -273,6 +283,14 @@ class DcPqAttestationRunnerTest {
         }
 
         val pqMessages = listOfNotNull(
+            DcSlotMessageConfig(
+                type = DcSlotMessageType.GOLDFISH_ATTESTATION,
+                sizeBytes = acVoteBytes,
+                publishOffset = acVoteAt,
+                publisherSelection = DcPublisherSelection.RANDOM_VALIDATORS,
+                messagesPerSlot = acVotes,
+                topics = DcSlotMessageTopics.Global
+            ).takeIf { acVotes > 0 },
             DcSlotMessageConfig(
                 type = DcSlotMessageType.FFG_ATTESTATION,
                 sizeBytes = voteBytes,
