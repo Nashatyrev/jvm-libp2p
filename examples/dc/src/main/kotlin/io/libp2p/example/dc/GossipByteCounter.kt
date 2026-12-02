@@ -230,6 +230,33 @@ class GossipByteCounter(private val slotProfile: DcSlotProfileParams? = null) : 
         _controlBreakdownReadMeasured.add(rpc)
     }
 
+    /**
+     * Bytes another protocol on this node read for a message of [type] ([firstSighting] or a
+     * duplicate), or for its own control traffic when [type] is null, put into the same slot
+     * profile buckets as gossip's own. Only the profile sees them, not gossip's totals.
+     */
+    fun countExternalRead(type: DcSlotMessageType?, bytes: Long, firstSighting: Boolean) {
+        val params = slotProfile ?: return
+        val bucket = currentTimeSupplier?.invoke()?.let { params.bucketOf(it) } ?: return
+        if (type == null) {
+            _controlBytesReadByBucket?.get(bucket)?.addAndGet(bytes)
+            return
+        }
+        val byTypeBucket = if (firstSighting) _uniqueMessageBytesByTypeBucket else _duplicateMessageBytesByTypeBucket
+        byTypeBucket.computeIfAbsent(type) { Array(params.bucketCount) { AtomicLong(0) } }[bucket].addAndGet(bytes)
+    }
+
+    /** The outbound counterpart of [countExternalRead]. */
+    fun countExternalWritten(type: DcSlotMessageType?, bytes: Long) {
+        val params = slotProfile ?: return
+        val bucket = currentTimeSupplier?.invoke()?.let { params.bucketOf(it) } ?: return
+        if (type == null) {
+            _controlBytesWrittenByBucket?.get(bucket)?.addAndGet(bytes)
+            return
+        }
+        _messageBytesWrittenByTypeBucket.computeIfAbsent(type) { Array(params.bucketCount) { AtomicLong(0) } }[bucket].addAndGet(bytes)
+    }
+
     /** The outbound counterpart of [countSlotProfile], with no first-copy/duplicate split. */
     private fun countSlotProfileWritten(rpc: Rpc.RPC) {
         val params = slotProfile ?: return

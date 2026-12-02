@@ -142,6 +142,17 @@ data class DcRunConfig(
      * connections, e.g. another broadcast protocol carrying one message type. Null for none.
      */
     val companionProgram: ((SimNodeId) -> NodeProgram?)? = null,
+    /**
+     * Like [companionProgram], but built from the node's gossip program, for a protocol that reports
+     * into the same recorders and byte counters (see [externalTypes]). Used when [companionProgram]
+     * gives none.
+     */
+    val companionOf: ((DcNodeProgram) -> NodeProgram?)? = null,
+    /**
+     * Message types gossip neither subscribes to nor publishes: a [companionOf] program carries
+     * them, recording publications and deliveries into the run's recorders itself.
+     */
+    val externalTypes: Set<DcSlotMessageType> = emptySet(),
     /** Every node sends each message type on a prioritized stream of its own, or null for one stream per peer. */
     val streamLanes: DcStreamLanes? = null,
     val randomSeed: Long = 0
@@ -241,7 +252,9 @@ class DcNodeProgramFactory<R>(
     val programs: List<DcNodeProgram> get() = nodePrograms
 
     override fun createNode(id: SimNodeId): NodeProgram =
-        createDcNode(id).let { dc -> config.companionProgram?.invoke(id)?.let { DcCompositeNodeProgram(dc, it) } ?: dc }
+        createDcNode(id).let { dc ->
+            (config.companionProgram?.invoke(id) ?: config.companionOf?.invoke(dc))?.let { DcCompositeNodeProgram(dc, it) } ?: dc
+        }
 
     private fun createDcNode(id: SimNodeId): DcNodeProgram =
         DcNodeProgram(
@@ -259,6 +272,7 @@ class DcNodeProgramFactory<R>(
             // Gossip params are a property of the node, not of the run; see DcNodeGroup.gossipParams.
             params = network.node(id).gossipParams,
             streamLanes = config.streamLanes?.gossipStreamLanes,
+            externalTypes = config.externalTypes,
             randomSeed = config.randomSeed + id
         ).also { nodePrograms += it }
 

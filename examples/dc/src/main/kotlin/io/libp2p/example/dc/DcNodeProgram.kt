@@ -36,8 +36,8 @@ class DcNodeProgram(
     connectToNodeIds: List<SimNodeId>,
     private val slotMessageSubnetIds: Map<DcSlotMessageType, Set<Int>>,
     private val completeAt: Duration,
-    private val messageSchedules: List<DcSlotMessageSchedule> = emptyList(),
-    private val messageRecorders: Map<DcSlotMessageType, DcSlotMessageRecorder> = emptyMap(),
+    val messageSchedules: List<DcSlotMessageSchedule> = emptyList(),
+    val messageRecorders: Map<DcSlotMessageType, DcSlotMessageRecorder> = emptyMap(),
     /** Shared by every node so their [GossipByteCounter]s all bucket wire bytes the same way. */
     private val slotProfile: DcSlotProfileParams? = null,
     /** Collects QUIC path snapshots at [quicStatsAt]; diagnostic, null when not asked for. */
@@ -51,6 +51,8 @@ class DcNodeProgram(
     scoreParams: GossipScoreParams = GossipScoreParams(),
     /** Prioritized streams per peer, see [DcRunConfig.streamLanes]; null for one stream per peer. */
     private val streamLanes: GossipStreamLanes? = null,
+    /** Types another program on this node carries; gossip neither subscribes to nor publishes them. */
+    private val externalTypes: Set<DcSlotMessageType> = emptySet(),
     randomSeed: Long = 0
 ) : GossipNodeProgram(simNodeId, connectToNodeIds, params, scoreParams, randomSeed) {
 
@@ -135,7 +137,7 @@ class DcNodeProgram(
      * wave — reporting deliveries as a multiple of what actually arrived.
      */
     private fun subscribe(simContext: SimContext) {
-        messageSchedules.groupBy { it.config.type }.forEach { (type, schedules) ->
+        messageSchedules.filter { it.config.type !in externalTypes }.groupBy { it.config.type }.forEach { (type, schedules) ->
             val subnetIds = slotMessageSubnetIds[type].orEmpty()
             val topics = schedules.flatMap { it.subscriptionsOf(subnetIds) }.distinct()
             if (topics.isNotEmpty()) {
@@ -173,7 +175,7 @@ class DcNodeProgram(
     }
 
     private fun schedulePublications(simContext: SimContext) {
-        val myMessages = messageSchedules.flatMap { messageSchedule ->
+        val myMessages = messageSchedules.filter { it.config.type !in externalTypes }.flatMap { messageSchedule ->
             messageSchedule.messagesOf(simNodeId).map { messageSchedule to it }
         }
         if (myMessages.isEmpty()) return

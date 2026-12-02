@@ -16,6 +16,7 @@ import io.libp2p.example.dc.DcSlotMessageTopics
 import io.libp2p.example.dc.DcSlotMessageType
 import io.libp2p.example.dc.DcWithholdingAttack
 import io.libp2p.example.dc.peerGraph
+import io.libp2p.example.dc.proofbroadcast.DcSlotAnnouncePull
 import io.libp2p.example.dc.seacast.LadderConfig
 import io.libp2p.pubsub.gossip.GossipParams
 import io.libp2p.pubsub.gossip.IWantPolicy
@@ -45,7 +46,10 @@ import kotlin.time.Duration.Companion.seconds
  *    aggregate per subnet travel)
  *  - `sigBytes` (2404; 1204 = bottom layer only, the top layer cached per validator)
  *  - `aggregateProtocol` (gossip; seacast sends the aggregates over a SEACAST broadcast instead, with
- *    `seacastRung` (17, the full ladder) and `seacastD` (8, its mesh degree); see [SeacastAggregates])
+ *    `seacastRung` (17, the full ladder) and `seacastD` (8, its mesh degree); see [SeacastAggregates];
+ *    pull sends them by announce and pull over Waggle topics, see [DcSlotAnnouncePull])
+ *  - `voteProtocol` (gossip; pull: votes by announce and pull too), with `pullFetchTimeoutMs` (10000)
+ *    and `pullAnnounceIntervalMs` (0: announcements batched per event-loop task only)
  *  - `attestAtMs` (3000), `aggregateAtMs` (6500), `aggregateKiB` (260), `aggregateParts` (1; N splits
  *    each aggregate into N gossip messages from one pool node, and prints when nodes hold all pieces)
  *  - `finalAtMs` (unset = the subnet aggregates are the end product; set = one merged proof of
@@ -73,11 +77,16 @@ class DcPqAttestationRunnerTest {
         val aggregateBytes = (prop("aggregateKiB")?.toInt() ?: 260) * 1024
         val aggregateParts = prop("aggregateParts")?.toInt() ?: 1
         // "seacast": aggregates travel over a SEACAST broadcast next to gossip instead of over gossip.
-        val seacast = when (val p = prop("aggregateProtocol") ?: "gossip") {
-            "gossip" -> false
-            "seacast" -> true
-            else -> error("aggregateProtocol must be gossip or seacast, got $p")
-        }
+        val aggregateProtocol = prop("aggregateProtocol") ?: "gossip"
+        require(aggregateProtocol in setOf("gossip", "seacast", "pull")) { "aggregateProtocol must be gossip, seacast or pull, got $aggregateProtocol" }
+        val seacast = aggregateProtocol == "seacast"
+        val voteProtocol = prop("voteProtocol") ?: "gossip"
+        require(voteProtocol in setOf("gossip", "pull")) { "voteProtocol must be gossip or pull, got $voteProtocol" }
+        // Types announce and pull carries instead of gossip.
+        val pullTypes = setOfNotNull(
+            DcSlotMessageType.FFG_ATTESTATION.takeIf { voteProtocol == "pull" },
+            DcSlotMessageType.AGGREGATES.takeIf { aggregateProtocol == "pull" }
+        )
         val finalAt = prop("finalAtMs")?.toLong()?.milliseconds
         val finalBytes = (prop("finalKiB")?.toInt() ?: 330) * 1024
         val background = prop("background") != "false"
@@ -237,16 +246,20 @@ class DcPqAttestationRunnerTest {
         // published by one pool node. One config per aggregate, so the pieces share a publisher;
         // the configs are 1 ms apart only because a type's waves need distinct offsets.
         val aggregateCount = subnets * aggregatesPerSubnet
-        val segmentedAggregates = if (aggregateParts == 1 || seacast) emptyList() else (0 until aggregateCount).map { i ->
-            DcSlotMessageConfig(
-                type = DcSlotMessageType.AGGREGATES,
-                sizeBytes = (aggregateBytes + aggregateParts - 1) / aggregateParts,
-                publishOffset = aggregateAt + i.milliseconds,
-                publisherGroups = setOf("validator-pools"),
-                publisherSelection = DcPublisherSelection.VALIDATOR_WEIGHTED,
-                messagesPerSlot = aggregateParts,
-                topics = DcSlotMessageTopics.Global
-            )
+        val segmentedAggregates = if (aggregateParts == 1 || seacast) {
+            emptyList()
+        } else {
+            (0 until aggregateCount).map { i ->
+                DcSlotMessageConfig(
+                    type = DcSlotMessageType.AGGREGATES,
+                    sizeBytes = (aggregateBytes + aggregateParts - 1) / aggregateParts,
+                    publishOffset = aggregateAt + i.milliseconds,
+                    publisherGroups = setOf("validator-pools"),
+                    publisherSelection = DcPublisherSelection.VALIDATOR_WEIGHTED,
+                    messagesPerSlot = aggregateParts,
+                    topics = DcSlotMessageTopics.Global
+                )
+            }
         }
 
         val pqMessages = listOfNotNull(
@@ -290,21 +303,41 @@ class DcPqAttestationRunnerTest {
         )
 
         val config = DcScenarioRunnerTest.withStreamLanes(DcScenarioRunnerTest.withQuicStats(runConfig))
-        val seacastAggregates = if (!seacast) null else SeacastAggregates(
-            network = network,
-            graph = graph,
-            slotTimes = config.slotTimes,
-            publishOffset = aggregateAt,
-            aggregatesPerSlot = aggregateCount,
-            completeAt = config.completeAt,
-            config = LadderConfig(
-                rung = prop("seacastRung")?.toInt() ?: 17,
-                payloadBytes = aggregateBytes,
-                meshDegree = prop("seacastD")?.toInt() ?: 8
+        val seacastAggregates = if (!seacast) {
+            null
+        } else {
+            SeacastAggregates(
+                network = network,
+                graph = graph,
+                slotTimes = config.slotTimes,
+                publishOffset = aggregateAt,
+                aggregatesPerSlot = aggregateCount,
+                completeAt = config.completeAt,
+                config = LadderConfig(
+                    rung = prop("seacastRung")?.toInt() ?: 17,
+                    payloadBytes = aggregateBytes,
+                    meshDegree = prop("seacastD")?.toInt() ?: 8
+                )
             )
-        )
+        }
         seacastAggregates?.let { println("PQ attestations: aggregates over SEACAST: ${it.describe()}") }
         val schedules = DcScenario.defaultMessageSchedules(network, config)
+        val slotPull = if (pullTypes.isEmpty()) {
+            null
+        } else {
+            DcSlotAnnouncePull(
+                nodeCount = network.nodeCount,
+                types = pullTypes,
+                schedules = schedules,
+                interested = { node, message ->
+                    message.subnetId?.let { network.node(node).slotMessageSubnetIds[message.type]?.contains(it) == true } ?: true
+                },
+                completeAt = config.completeAt,
+                fetchTimeout = (prop("pullFetchTimeoutMs")?.toLong() ?: 10_000).milliseconds,
+                announceInterval = (prop("pullAnnounceIntervalMs")?.toLong() ?: 0).milliseconds
+            )
+        }
+        slotPull?.let { println("PQ attestations: ${it.describe()}") }
         // Withholding attackers: drawn from the whole network, except the aggregators of this run --
         // an aggregate whose only holder withholds it says nothing about the network.
         val attack = prop("attackFraction")?.toDouble()?.takeIf { it > 0 }?.let { fraction ->
@@ -312,7 +345,10 @@ class DcPqAttestationRunnerTest {
                 .flatMap { it.messages }.map { it.publisherNodeId }.toSet()
             DcWithholdingAttack(
                 attackerNodeIds = DcWithholdingAttack.pickAttackers(
-                    network, fraction, aggregators, prop("attackSeed")?.toLong() ?: 1
+                    network,
+                    fraction,
+                    aggregators,
+                    prop("attackSeed")?.toLong() ?: 1
                 ),
                 startsAt = config.slotTimes[0],
                 eagerIHave = prop("attackIHave") == "eager"
@@ -328,7 +364,12 @@ class DcPqAttestationRunnerTest {
         val report = DcScenario.run(
             network = network,
             graph = graph,
-            config = config.copy(attack = attack, companionProgram = seacastAggregates?.let { it::programOf }),
+            config = config.copy(
+                attack = attack,
+                companionProgram = seacastAggregates?.let { it::programOf },
+                companionOf = slotPull?.let { it::programOf },
+                externalTypes = pullTypes
+            ),
             messageSchedules = schedules,
             onComplete = { factory, _ ->
                 if (attack != null) {
@@ -338,6 +379,7 @@ class DcPqAttestationRunnerTest {
             }
         )
         println(report)
+        slotPull?.let { printPullStats(network, it, config.slotCount) }
         seacastAggregates?.printArrival(config.warmupSlots, config.slotCount)
         if (aggregateParts > 1) printSegmentedAggregates(network, report, config.slotTimes, aggregateParts)
     }
@@ -380,8 +422,28 @@ class DcPqAttestationRunnerTest {
             fun pct(q: Double) = if (times.isEmpty()) Double.NaN else times[minOf(times.size - 1, (q * times.size).toInt())] / 1000
             println(
                 "  %-16s complete=%d/%d (%.2f%%) p50=%.2f p90=%.2f p99=%.2f max=%.2f".format(
-                    group, times.size, expected, 100.0 * times.size / expected,
-                    pct(0.5), pct(0.9), pct(0.99), times.lastOrNull()?.div(1000) ?: Double.NaN
+                    group,
+                    times.size,
+                    expected,
+                    100.0 * times.size / expected,
+                    pct(0.5),
+                    pct(0.9),
+                    pct(0.99),
+                    times.lastOrNull()?.div(1000) ?: Double.NaN
+                )
+            )
+        }
+    }
+
+    /** Announce-and-pull counts per node per slot, by group, over every slot of the run (warm-up included). */
+    private fun <R> printPullStats(network: DcNetwork<R>, pull: DcSlotAnnouncePull, slots: Int) {
+        println("slot announce-pull, per node per slot (all $slots slots):")
+        network.nodes.groupBy { it.groupName }.forEach { (group, nodes) ->
+            fun avg(a: java.util.concurrent.atomic.AtomicLongArray) = nodes.sumOf { a.get(it.simNodeId) }.toDouble() / nodes.size / slots
+            println(
+                "  %-16s announced ids=%.0f fetched=%.0f failed=%.1f served=%.0f missing=%.1f duplicates=%.1f control sent=%.2f MB send errors=%.1f".format(
+                    group, avg(pull.announcementsSent), avg(pull.fetchesSent), avg(pull.fetchesFailed), avg(pull.served),
+                    avg(pull.missingSent), avg(pull.duplicates), avg(pull.controlBytesSent) / 1e6, avg(pull.sendErrors)
                 )
             )
         }
