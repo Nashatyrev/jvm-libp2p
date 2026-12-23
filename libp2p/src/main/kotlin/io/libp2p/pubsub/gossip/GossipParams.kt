@@ -314,7 +314,19 @@ data class GossipParams(
      * [IWantPolicy.DISCIPLINED] only: how long a peer that broke a promise is left out of the
      * announcers we are willing to ask.
      */
-    val pullParkDuration: Duration = 30.seconds
+    val pullParkDuration: Duration = 30.seconds,
+
+    /**
+     * Whether an IDONTWANT also drops the copies of the message that are still queued for that peer.
+     * When false it only stops copies that have not been queued yet.
+     */
+    val iDontWantDropsQueued: Boolean = true,
+
+    /**
+     * Whether a message id is advertised to a peer at most once. When false every heartbeat offers the
+     * whole gossip window to the peers it picks, whatever they were told before.
+     */
+    val iHaveOncePerPeer: Boolean = true
 
 ) {
     init {

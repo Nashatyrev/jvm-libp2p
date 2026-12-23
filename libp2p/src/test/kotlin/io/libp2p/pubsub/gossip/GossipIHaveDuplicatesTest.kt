@@ -60,6 +60,26 @@ class GossipIHaveDuplicatesTest : GossipTestsBase() {
     }
 
     @Test
+    fun `should advertise the whole window on every heartbeat when iHaveOncePerPeer is off`() {
+        val params = gossipParams(dLazy = 100).copy(iHaveOncePerPeer = false)
+        val test = ManyRoutersTest(mockRouterCount = 8, params = params)
+
+        test.gossipRouter.subscribe("topic1")
+        test.routers.forEach { it.router.subscribe("topic1") }
+        test.connectAll()
+        test.fuzz.timeController.addTime(2.seconds)
+        test.mockRouters.forEach { it.inboundMessages.clear() }
+
+        test.gossipRouter.publish(newMessage("topic1", 0L, "Hello-0".toByteArray()))
+        repeat(params.gossipSize + 1) {
+            test.fuzz.timeController.addTime(params.heartbeatInterval)
+        }
+
+        val copies = test.mockRouters.map { it.advertisedMessageIds().size }.filter { it > 0 }
+        assertThat(copies).isNotEmpty().allMatch { it == params.gossipSize }
+    }
+
+    @Test
     fun `should still gossip newly published messages to already gossiped peers`() {
         val params = gossipParams(dLazy = 100)
         val test = ManyRoutersTest(mockRouterCount = 8, params = params)

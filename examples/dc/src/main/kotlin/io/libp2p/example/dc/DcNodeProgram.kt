@@ -7,6 +7,8 @@ import io.libp2p.etc.types.toProtobuf
 import io.libp2p.etc.types.toWBytes
 import io.libp2p.pubsub.AbstractPubsubMessage
 import io.libp2p.pubsub.DEFAULT_PUBSUB_MESSAGE_ID_LENGTH
+import io.libp2p.pubsub.PubsubProtocol
+import io.libp2p.pubsub.gossip.GossipExtension
 import io.libp2p.pubsub.gossip.GossipParams
 import io.libp2p.pubsub.gossip.GossipScoreParams
 import io.libp2p.pubsub.gossip.GossipStreamLanes
@@ -53,11 +55,29 @@ class DcNodeProgram(
     private val streamLanes: GossipStreamLanes? = null,
     /** Types another program on this node carries; gossip neither subscribes to nor publishes them. */
     private val externalTypes: Set<DcSlotMessageType> = emptySet(),
+    /** Blocks travel as partial messages, see [DcRunConfig.partialBlocks]; null for whole gossip messages. */
+    private val partialBlocks: DcPartialBlocks? = null,
     randomSeed: Long = 0
 ) : GossipNodeProgram(simNodeId, connectToNodeIds, params, scoreParams, randomSeed) {
 
     private val random = Random(randomSeed)
-    val gossipByteCounter = GossipByteCounter(slotProfile).also { it.timeline = announceTimeline }
+    val gossipByteCounter = GossipByteCounter(slotProfile, partialBlocks?.config).also { it.timeline = announceTimeline }
+
+    private lateinit var simContext: SimContext
+
+    private val partialBlockNode: DcPartialBlockNode? = partialBlocks?.let { shared ->
+        DcPartialBlockNode(
+            shared = shared,
+            simNodeId = simNodeId,
+            topic = blockTopic,
+            router = { gossipRouter },
+            gossip = { gossipProtocol },
+            now = { simContext.timer.elapsedTime() },
+            random = Random(randomSeed * 31 + 7),
+            schedule = { delay, task -> simContext.scheduler.executeAfterDelay(delay) { task() } },
+            onDelivered = { header -> recordDelivered(DcSlotMessageType.BLOCK, header) }
+        )
+    }
 
     /** The withholding side of [DcWithholdingAttack], or null on an honest node. */
     val withholdingHandler: DcWithholdingHandler? = attack?.let { DcWithholdingHandler(it, gossipByteCounter) }
@@ -82,6 +102,12 @@ class DcNodeProgram(
     override fun configureGossipRouterBuilder(builder: GossipRouterBuilder) {
         super.configureGossipRouterBuilder(builder)
         builder.streamLanes = streamLanes
+        partialBlockNode?.let {
+            // Extensions need gossipsub v1.3; every node of such a run is built the same way.
+            builder.protocol = PubsubProtocol.Gossip_V_1_3
+            builder.enabledGossipExtensions(GossipExtension.PARTIAL_MESSAGES)
+            builder.partialMessagesHandler = it
+        }
         builder.messageFactory = { msg: Rpc.Message ->
             object : AbstractPubsubMessage() {
                 override val protobufMessage: Rpc.Message = Rpc.Message.newBuilder()
@@ -105,6 +131,7 @@ class DcNodeProgram(
         super.start(simContext, networkContext)
 
     override fun onAllConnected(simContext: SimContext, networkContext: NetworkContext) {
+        this.simContext = simContext
         // Set before subscribing, so no publish this node's mesh peers send it can arrive un-bucketed.
         gossipByteCounter.currentTimeSupplier = { simContext.timer.elapsedTime() }
         withholdingHandler?.let { handler ->
@@ -141,10 +168,18 @@ class DcNodeProgram(
             val subnetIds = slotMessageSubnetIds[type].orEmpty()
             val topics = schedules.flatMap { it.subscriptionsOf(subnetIds) }.distinct()
             if (topics.isNotEmpty()) {
-                messageApi.subscribe(
-                    Consumer { msg -> onSlotMessage(type, msg, simContext) },
-                    *topics.toTypedArray()
-                )
+                val subscribe = Runnable {
+                    messageApi.subscribe(
+                        Consumer { msg -> onSlotMessage(type, msg, simContext) },
+                        *topics.toTypedArray()
+                    )
+                }
+                if (type == DcSlotMessageType.BLOCK && partialBlocks != null) {
+                    // The partial options must be in place before the subscription announces them.
+                    gossipProtocol.enablePartialMessagesForTopic(blockTopic).thenRun(subscribe)
+                } else {
+                    subscribe.run()
+                }
             }
         }
     }
@@ -152,6 +187,10 @@ class DcNodeProgram(
     private fun onSlotMessage(type: DcSlotMessageType, msg: MessageApi, simContext: SimContext) {
         val header = headerOf(msg) ?: return
         if (header.kind != DcMessageKind.SLOT_MESSAGE && header.kind != DcMessageKind.BLOCK) return
+        recordDelivered(type, header)
+    }
+
+    private fun recordDelivered(type: DcSlotMessageType, header: DcMessageHeader) {
         messageRecorders.getValue(type).recordDelivered(
             DcSlotMessageDelivery(
                 messageId = header.id,
@@ -180,7 +219,23 @@ class DcNodeProgram(
         }
         if (myMessages.isEmpty()) return
         val publisher = messageApi.createPublisher(privKey = null, seqIdGenerator = { null })
-        val (batched, single) = myMessages.partition { (messageSchedule, _) -> messageSchedule.config.batchPublish }
+        val (blocks, others) = myMessages.partition { (_, message) -> partialBlocks != null && message.type == DcSlotMessageType.BLOCK }
+        blocks.forEach { (messageSchedule, message) ->
+            publishAt(simContext, messageSchedule.timeOf(message)) { publishedAt ->
+                messageRecorders.getValue(message.type).recordPublished(message, publishedAt)
+                val skeleton = payload(
+                    DcMessageKind.SLOT_MESSAGE,
+                    message.id,
+                    message.slotIndex,
+                    DcMessagePayload.NO_SUBNET,
+                    publishedAt,
+                    partialBlocks!!.config.skeletonBytes
+                ).toByteArray()
+                partialBlocks.storeSkeleton(message.id, skeleton)
+                partialBlockNode!!.publish(message.id, DcMessagePayload.decode(skeleton)!!)
+            }
+        }
+        val (batched, single) = others.partition { (messageSchedule, _) -> messageSchedule.config.batchPublish }
         single.forEach { (messageSchedule, message) ->
             publishAt(simContext, messageSchedule.timeOf(message)) { publishedAt ->
                 messageRecorders.getValue(messageSchedule.config.type)
@@ -243,4 +298,8 @@ class DcNodeProgram(
             random = random
         )
     )
+
+    private companion object {
+        val blockTopic: String = DcSlotMessageTopics.Global.topic(DcSlotMessageType.BLOCK, null).topic
+    }
 }

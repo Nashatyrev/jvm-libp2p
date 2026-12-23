@@ -37,7 +37,11 @@ import kotlin.time.Duration
  * [DcNodeProgram.onAllConnected].
  */
 @io.netty.channel.ChannelHandler.Sharable
-class GossipByteCounter(private val slotProfile: DcSlotProfileParams? = null) : ChannelDuplexHandler() {
+class GossipByteCounter(
+    private val slotProfile: DcSlotProfileParams? = null,
+    /** Set when blocks travel as partial messages: skeletons and parts then count as block bytes. */
+    private val partialBlocks: DcPartialBlockConfig? = null
+) : ChannelDuplexHandler() {
 
     /** Set once this node's simulated clock is available; reads before that are not bucketed. */
     var currentTimeSupplier: (() -> Duration)? = null
@@ -225,10 +229,34 @@ class GossipByteCounter(private val slotProfile: DcSlotProfileParams? = null) : 
                 buckets[bucket].addAndGet(size)
             }
         }
+        publishBytes += countPartialBlockRead(rpc, bucket, params)
         val totalBytes = rpc.serializedSize + VARINT_OVERHEAD
         _controlBytesReadByBucket?.get(bucket)?.addAndGet(totalBytes - publishBytes)
         _controlBreakdownReadMeasured.add(rpc)
     }
+
+    /**
+     * Skeleton and attestation bytes of a partial block message, each first copy or duplicate on its
+     * own. Metadata, topic and group id stay control. Returns the bytes attributed to blocks.
+     */
+    private fun countPartialBlockRead(rpc: Rpc.RPC, bucket: Int, params: DcSlotProfileParams): Long {
+        val config = partialBlocks ?: return 0
+        if (!rpc.hasPartial() || !rpc.partial.hasPartialMessage()) return 0
+        val messageId = DcPartialBlockCodec.messageIdOf(rpc.partial.groupID) ?: return 0
+        val (skeleton, present) = DcPartialBlockCodec.decodeMessage(rpc.partial.partialMessage, config.attestations)
+        fun firstSighting(part: Int) = _seenBlockParts.add(messageId.toLong() * DcPartialBlockConfig.MAX_PARTS + part)
+        var unique = 0L
+        if (skeleton != null && firstSighting(config.attestations)) unique += skeleton.size()
+        present.stream().forEach { if (firstSighting(it)) unique += config.attestationBytes }
+        val total = rpc.partial.partialMessage.size().toLong()
+        fun add(to: ConcurrentHashMap<DcSlotMessageType, Array<AtomicLong>>, bytes: Long) =
+            to.computeIfAbsent(DcSlotMessageType.BLOCK) { Array(params.bucketCount) { AtomicLong(0) } }[bucket].addAndGet(bytes)
+        add(_uniqueMessageBytesByTypeBucket, unique)
+        add(_duplicateMessageBytesByTypeBucket, total - unique)
+        return total
+    }
+
+    private val _seenBlockParts = ConcurrentHashMap.newKeySet<Long>()
 
     /**
      * Bytes another protocol on this node read for a message of [type] ([firstSighting] or a
@@ -273,6 +301,12 @@ class GossipByteCounter(private val slotProfile: DcSlotProfileParams? = null) : 
                 }
                 buckets[bucket].addAndGet(size)
             }
+        }
+        if (partialBlocks != null && rpc.hasPartial() && rpc.partial.hasPartialMessage()) {
+            val size = rpc.partial.partialMessage.size().toLong()
+            publishBytes += size
+            _messageBytesWrittenByTypeBucket
+                .computeIfAbsent(DcSlotMessageType.BLOCK) { Array(params.bucketCount) { AtomicLong(0) } }[bucket].addAndGet(size)
         }
         val totalBytes = rpc.serializedSize + VARINT_OVERHEAD
         _controlBytesWrittenByBucket?.get(bucket)?.addAndGet(totalBytes - publishBytes)

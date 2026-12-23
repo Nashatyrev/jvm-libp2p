@@ -155,6 +155,11 @@ data class DcRunConfig(
     val externalTypes: Set<DcSlotMessageType> = emptySet(),
     /** Every node sends each message type on a prioritized stream of its own, or null for one stream per peer. */
     val streamLanes: DcStreamLanes? = null,
+    /**
+     * Blocks travel over the gossipsub partial-messages extension, skeleton first and each attestation
+     * as a part (see [DcPartialBlockNode]); null: as one gossip message.
+     */
+    val partialBlocks: DcPartialBlocks? = null,
     val randomSeed: Long = 0
 ) {
     init {
@@ -273,6 +278,7 @@ class DcNodeProgramFactory<R>(
             params = network.node(id).gossipParams,
             streamLanes = config.streamLanes?.gossipStreamLanes,
             externalTypes = config.externalTypes,
+            partialBlocks = config.partialBlocks,
             randomSeed = config.randomSeed + id
         ).also { nodePrograms += it }
 

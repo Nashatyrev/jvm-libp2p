@@ -697,8 +697,10 @@ open class GossipRouter(
         val timeReceived = currentTimeSupplier()
         val messageIds = msg.messageIDsList.map { it.toWBytes() }
         messageIds.associateWithTo(iDontWantCacheEntry.messageIdsAndTimeReceived) { timeReceived }
-        pendingRpcParts.getQueueOrNull(peer)?.removePublishes(messageIds.toSet())
-            ?.let { GossipForwardStats.queuedDropped.addAndGet(it.toLong()) }
+        if (params.iDontWantDropsQueued) {
+            pendingRpcParts.getQueueOrNull(peer)?.removePublishes(messageIds.toSet())
+                ?.let { GossipForwardStats.queuedDropped.addAndGet(it.toLong()) }
+        }
     }
 
     private fun processPrunePeers(peersList: List<Rpc.PeerInfo>) {
@@ -1125,7 +1127,7 @@ open class GossipRouter(
                 // a message stays in the gossip window for several heartbeats and a peer may be
                 // selected on any of them: advertise only what this peer hasn't been told about yet
                 val peerMessageIds = shuffledMessageIds
-                    .filterNot { mCache.wasGossipedTo(peer.peerId, it) }
+                    .filterNot { params.iHaveOncePerPeer && mCache.wasGossipedTo(peer.peerId, it) }
                     .take(params.maxIHaveLength)
                 if (peerMessageIds.isNotEmpty()) {
                     mCache.markGossipedTo(peer.peerId, peerMessageIds)

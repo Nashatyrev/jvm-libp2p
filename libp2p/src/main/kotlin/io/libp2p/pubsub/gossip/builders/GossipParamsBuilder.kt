@@ -89,6 +89,10 @@ class GossipParamsBuilder {
 
     private var pullParkDuration: Duration? = null
 
+    private var iDontWantDropsQueued: Boolean? = null
+
+    private var iHaveOncePerPeer: Boolean? = null
+
     init {
         val source = GossipParams()
         this.D = source.D
@@ -125,6 +129,8 @@ class GossipParamsBuilder {
         this.pullRetryTimeout = source.pullRetryTimeout
         this.pullBrokenPromiseTimeout = source.pullBrokenPromiseTimeout
         this.pullParkDuration = source.pullParkDuration
+        this.iDontWantDropsQueued = source.iDontWantDropsQueued
+        this.iHaveOncePerPeer = source.iHaveOncePerPeer
     }
 
     fun D(value: Int): GossipParamsBuilder = apply { D = value }
@@ -213,6 +219,10 @@ class GossipParamsBuilder {
 
     fun pullParkDuration(value: Duration): GossipParamsBuilder = apply { pullParkDuration = value }
 
+    fun iDontWantDropsQueued(value: Boolean): GossipParamsBuilder = apply { iDontWantDropsQueued = value }
+
+    fun iHaveOncePerPeer(value: Boolean): GossipParamsBuilder = apply { iHaveOncePerPeer = value }
+
     fun build(): GossipParams {
         calculateMissing()
         checkRequiredFields()
@@ -255,7 +265,9 @@ class GossipParamsBuilder {
             pullRequestsPerMessage = pullRequestsPerMessage!!,
             pullRetryTimeout = pullRetryTimeout!!,
             pullBrokenPromiseTimeout = pullBrokenPromiseTimeout!!,
-            pullParkDuration = pullParkDuration!!
+            pullParkDuration = pullParkDuration!!,
+            iDontWantDropsQueued = iDontWantDropsQueued!!,
+            iHaveOncePerPeer = iHaveOncePerPeer!!
         )
     }
 
@@ -301,5 +313,7 @@ class GossipParamsBuilder {
         check(pullRetryTimeout != null, { "pullRetryTimeout must not be null" })
         check(pullBrokenPromiseTimeout != null, { "pullBrokenPromiseTimeout must not be null" })
         check(pullParkDuration != null, { "pullParkDuration must not be null" })
+        check(iDontWantDropsQueued != null, { "iDontWantDropsQueued must not be null" })
+        check(iHaveOncePerPeer != null, { "iHaveOncePerPeer must not be null" })
     }
 }
