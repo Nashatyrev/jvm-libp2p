@@ -14,6 +14,8 @@ h1{font-size:clamp(26px,4vw,36px);line-height:1.1;margin:0 0 10px;text-wrap:bala
 h2{font-size:19px;margin:30px 0 6px}p{margin:0 0 10px;max-width:78ch}.mute{color:var(--mute);font-size:14px}
 .ctl{display:flex;flex-wrap:wrap;gap:12px 22px;margin:20px 0 16px}
 fieldset{border:0;padding:0;margin:0}legend{font-size:14px;color:var(--mute);padding:0 0 4px}
+.info{color:var(--acc);text-decoration:none;font-size:17px;line-height:1;padding:4px 6px;margin:-4px 0}.info:hover{opacity:.7}.info:focus-visible{outline:2px solid var(--ink);border-radius:4px}
+#improvements{scroll-margin-top:16px}#improvements:target{color:var(--ink);font-weight:600}
 .seg{display:flex;flex-wrap:wrap;border:1px solid var(--line);border-radius:8px;overflow:hidden;width:fit-content}
 .seg label{position:relative;padding:9px 13px;min-height:44px;display:flex;align-items:center;cursor:pointer;font-size:15px}
 .seg label:has(:checked){background:var(--acc);color:var(--on);font-weight:600}.seg label:has(:focus-visible){outline:2px solid var(--ink);outline-offset:-3px}
@@ -48,7 +50,7 @@ th:first-child,td:first-child{text-align:left}tr.tot td{font-weight:600}
 <li><b>Attestations, at 3 s:</b> 256 messages of 2 KiB, not aggregated, on one topic that every node receives.</li>
 </ul>
 <p class="mute imp">This is not how a real slot runs. In a real network, attesters would vote as soon as they receive the block. Here the payload, blobs and attestations go out at fixed times, whether or not the block has arrived. The goal is a rough picture of what the network can carry, not a forecast of real slot timing.</p>
-<p class="mute imp">Gossipsub improvements. "Off" is plain gossipsub without these four, run only with D = 4:</p>
+<p class="mute imp" id="improvements">Gossipsub improvements. "Off" is plain gossipsub without these four, run only with D = 4:</p>
 <ul class="mute">
 <li><b>Disciplined IWANT:</b> a node asks one announcing peer for a missing message, not all of them, and tries the next after 200 ms.</li>
 <li><b>Batch publishing:</b> a proposer sends one copy of every chunk and column before the second copy of any.</li>
@@ -73,7 +75,7 @@ const S={g:'on',d:'8',v:'full',s:'1',n:'home'},$=i=>document.getElementById(i);
 const OPT=[['v','Block sent as',VAR],['s','Attestations in block',SLOT],['n','Node type',NODE],['d','Mesh size',{8:'D = 8',4:'D = 4'}],['g','Gossipsub improvements',IMP]];
 // D = 8 first: object keys would sort it after 4.
 for(const k in SLOT)if(!DATA['on|8|full|'+k])delete SLOT[k];
-$('ctl').innerHTML=OPT.map(([k,t,o])=>`<fieldset${k=='v'||k=='n'?' class="wide"':''}><legend>${t}</legend><div class="seg">${(k=='d'?['8','4']:k=='n'?Object.keys(NODE):Object.keys(o)).map(x=>`<label><input type="radio" id="${k}-${x}" name="${k}" value="${x}"${S[k]==x?' checked':''}>${o[x]}</label>`).join('')}</div>${k=='v'?`<div id="how" aria-live="polite">${Object.keys(HOW).map(x=>`<p data-v="${x}">${HOW[x]}</p>`).join('')}</div>`:''}</fieldset>`).join('');
+$('ctl').innerHTML=OPT.map(([k,t,o])=>`<fieldset${k=='v'||k=='n'?' class="wide"':''}><legend>${t}${k=='g'?' <a class="info" href="#improvements" aria-label="What the improvements are" title="What the improvements are">ⓘ</a>':''}</legend><div class="seg">${(k=='d'?['8','4']:k=='n'?Object.keys(NODE):Object.keys(o)).map(x=>`<label><input type="radio" id="${k}-${x}" name="${k}" value="${x}"${S[k]==x?' checked':''}>${o[x]}</label>`).join('')}</div>${k=='v'?`<div id="how" aria-live="polite">${Object.keys(HOW).map(x=>`<p data-v="${x}">${HOW[x]}</p>`).join('')}</div>`:''}</fieldset>`).join('');
 $('key').innerHTML=TYPES.slice().reverse().map(([,l,c])=>`<span><i style="background:var(--${c})"></i>${c=='ctl'?'':`<i style="background:var(--${c}2)"></i>`}${l}</span>`).join('')+'<span><i style="background:var(--grey)"></i>Raw UDP</span>';
 const key=(o={})=>{const q={...S,...o};return`${q.g}|${q.d}|${q.v}|${q.s}`},run=()=>DATA[key()][S.n];
 const f=(x,p)=>x.toFixed(p);
