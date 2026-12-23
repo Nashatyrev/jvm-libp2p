@@ -69,7 +69,7 @@ partial3:'The proposer pushes a small skeleton: the block with each attestation 
 known:'The same as partial messages, but nodes use the attestations they already received on the attestation topic. This is the best case: every node holds all of them, so only the skeleton is sent.'};
 const IMP={on:'On',off:'Off'};
 const S={g:'on',d:'8',v:'full',s:'1',n:'home'},$=i=>document.getElementById(i);
-const OPT=[['v','Block sent as',VAR],['d','Mesh size',{8:'D = 8',4:'D = 4'}],['s','Attestations in block',SLOT],['g','Gossipsub improvements',IMP],['n','Node type',NODE]];
+const OPT=[['v','Block sent as',VAR],['s','Attestations in block',SLOT],['d','Mesh size',{8:'D = 8',4:'D = 4'}],['g','Gossipsub improvements',IMP],['n','Node type',NODE]];
 // D = 8 first: object keys would sort it after 4.
 for(const k in SLOT)if(!DATA['on|8|full|'+k])delete SLOT[k];
 $('ctl').innerHTML=OPT.map(([k,t,o])=>`<fieldset${k=='v'?' class="wide"':''}><legend>${t}</legend><div class="seg">${(k=='d'?['8','4']:k=='n'?Object.keys(NODE):Object.keys(o)).map(x=>`<label><input type="radio" id="${k}-${x}" name="${k}" value="${x}"${S[k]==x?' checked':''}>${o[x]}</label>`).join('')}</div>${k=='v'?`<div id="how" aria-live="polite">${Object.keys(HOW).map(x=>`<p data-v="${x}">${HOW[x]}</p>`).join('')}</div>`:''}</fieldset>`).join('');
